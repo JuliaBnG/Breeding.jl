@@ -44,8 +44,8 @@ Base.show(io::IO, m::AnimalModel) = print(io, "AnimalModel: ", length(m.traits),
 
 """
     animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
-                 random = Pair[], ped = nothing, id = :id, sire = :sire, dam = :dam,
-                 R0) -> AnimalModel
+                 random = Pair[], ped = nothing, genomic = nothing, id = :id,
+                 sire = :sire, dam = :dam, R0) -> AnimalModel
 
 Build a linear mixed model from a table of records, without forming the
 design matrices by hand:
@@ -79,7 +79,9 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
     record (e.g. an unknown dam).
   - `K` is `:I` (the default; levels independent, levels = the sorted
     values found in the table), `:A` (numerator relationships from
-    `ped`; levels = the animals of the pedigree), or `(Kinv, labels)`, a
+    `ped`; levels = the animals of the pedigree), `:H` (single step: the
+    pedigree combined with the genomic relationships of `genomic`; levels
+    = the animals of the pedigree), or `(Kinv, labels)`, a
     `q × q` ``\\mathbf{K}^{-1}`` (e.g. ``\\mathbf{G}^{-1}``,
     ``\\mathbf{H}^{-1}``) whose rows belong to the animals `labels`.
   - `G0` is the covariance matrix among the components of the term,
@@ -91,6 +93,19 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
   `""`, `"0"`, `missing` or `nothing`). It is recoded by
   `RelationshipMatrices.renumber`, which adds parents without a row as
   founders, and ``\\mathbf{A}^{-1}`` comes from `RelationshipMatrices.ainv`.
+- `genomic`: the genotyped animals for `K = :H`, a `NamedTuple` with
+  - `ids`: their labels, all in `ped`;
+  - either `G`, their genomic relationship matrix (rows in the order of
+    `ids`), or `gt` and `p`, the `nlc × n₂` dosages (`Int8`, columns in the
+    order of `ids`) and base allele frequencies, from which ``\\mathbf{G}``
+    is made by `RelationshipMatrices.grm` (options `method`, `maf`, `loci`);
+  - optionally `delta`, `tau`, `omega`, `tune` and `core` (labels of the
+    core animals, a subset of `ids`), passed to `RelationshipMatrices.hinv`:
+    ``\\mathbf{H}^{-1} = \\mathbf{A}^{-1} + \\operatorname{diag}(0,
+    \\tau\\mathbf{G}^{*-1} - \\omega\\mathbf{A}_{22}^{-1})``,
+    ``\\mathbf{G}^* = (1-\\delta)\\mathbf{G} + \\delta\\mathbf{A}_{22}``. With
+    `gt` and `core`, `RelationshipMatrices.hinv_apy` computes the APY
+    inverse without any ``n_2 \\times n_2`` matrix.
 - `R0`: residual (co)variance matrix among traits (a number for one
   trait).
 
@@ -113,7 +128,8 @@ est.random[1]      # EBV of every animal of the pedigree, one column per trait
 ```
 """
 function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
-                      random = Pair[], ped = nothing, id = :id, sire = :sire, dam = :dam, R0)
+                      random = Pair[], ped = nothing, genomic = nothing, id = :id,
+                      sire = :sire, dam = :dam, R0)
     df = DataFrame(data; copycols = false)
     trts = traits isa AbstractVector ? Symbol.(traits) : [Symbol(traits)]
     T = length(trts)
@@ -196,7 +212,18 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
             hasproperty(P, c) || throw(ArgumentError("the pedigree has no column $c"))
         end
         r = RelationshipMatrices.renumber(P[!, id], P[!, sire], P[!, dam])
-        pedmap = (labels = r.id, index = r.index, Ainv = SparseMatrixCSC{Float64,Int}(ainv(r.sire, r.dam)))
+        pedmap = (labels = r.id, index = r.index, sire = r.sire, dam = r.dam)
+    end
+    Ainv = nothing
+    if any(s -> s isa Pair && s.second isa Tuple && first(s.second) === :A, random)
+        pedmap === nothing && throw(ArgumentError("K = :A needs a pedigree `ped`"))
+        Ainv = SparseMatrixCSC{Float64,Int}(ainv(pedmap.sire, pedmap.dam))
+    end
+    Hinv = nothing
+    if any(s -> s isa Pair && s.second isa Tuple && first(s.second) === :H, random)
+        pedmap === nothing && throw(ArgumentError("K = :H needs a pedigree `ped`"))
+        genomic === nothing && throw(ArgumentError("K = :H needs the genotyped animals `genomic`"))
+        Hinv = _hinv(pedmap, genomic)
     end
 
     # random effects
@@ -219,8 +246,9 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
             index = Dict(l => j for (j, l) in enumerate(lv))
             Kinv = I
         elseif K === :A
-            pedmap === nothing && throw(ArgumentError("K = :A needs a pedigree `ped`"))
-            lv, index, Kinv = pedmap.labels, pedmap.index, pedmap.Ainv
+            lv, index, Kinv = pedmap.labels, pedmap.index, Ainv
+        elseif K === :H
+            lv, index, Kinv = pedmap.labels, pedmap.index, Hinv
         elseif K isa Tuple && length(K) == 2
             Kinv, lv = K
             size(Kinv) == (length(lv), length(lv)) ||
@@ -228,7 +256,7 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
             index = Dict(l => j for (j, l) in enumerate(lv))
             length(index) == length(lv) || throw(ArgumentError("duplicated labels of Kinv"))
         else
-            throw(ArgumentError("K must be :I, :A or (Kinv, labels); got $(repr(K))"))
+            throw(ArgumentError("K must be :I, :A, :H or (Kinv, labels); got $(repr(K))"))
         end
         q = length(lv)
         Zs = SparseMatrixCSC{Float64,Int}[]
@@ -240,7 +268,7 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
                 ismissing(v) && return 0
                 j = get(index, v, 0)
                 j == 0 && throw(ArgumentError("$(repr(v)) in column $c is not a level of its " *
-                                              (K === :A ? "pedigree" : "Kinv")))
+                                              (K in (:A, :H) ? "pedigree" : "Kinv")))
                 j
             end
             for t = 1:T
@@ -255,6 +283,47 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
 
     res = T == 1 ? Homogeneous(R[1, 1]) : MultiTrait(trait, row, R)
     AnimalModel(y, X, effects, res, trts, row, trait, ftab, levels, comps)
+end
+
+# H⁻¹ over the animals of the renumbered pedigree
+function _hinv(pedmap, g)
+    g isa NamedTuple || throw(ArgumentError("genomic must be a NamedTuple"))
+    known = (:ids, :G, :gt, :p, :method, :maf, :loci, :delta, :tau, :omega, :tune, :core)
+    for k in keys(g)
+        k in known || throw(ArgumentError("unknown field $k of genomic; use $(join(known, ", "))"))
+    end
+    haskey(g, :ids) || throw(ArgumentError("genomic needs ids, the labels of the genotyped animals"))
+    haskey(g, :gt) == haskey(g, :p) || throw(ArgumentError("genomic needs both gt and p together"))
+    hasG, hasgt = haskey(g, :G), haskey(g, :gt)
+    hasG != hasgt || throw(ArgumentError("genomic needs either G, or gt and p"))
+    pos = map(g.ids) do l
+        k = get(pedmap.index, l, 0)
+        k == 0 && throw(ArgumentError("genotyped animal $(repr(l)) is not in the pedigree"))
+        Int(k)
+    end
+    allunique(pos) || throw(ArgumentError("a genotyped animal is listed twice"))
+    hkw = (; (k => g[k] for k in (:delta, :tau, :omega, :tune) if haskey(g, k))...)
+    gkw = (; (k => g[k] for k in (:method, :maf, :loci) if haskey(g, k))...)
+    !(hasG && !isempty(gkw)) || throw(ArgumentError("method, maf and loci apply only with gt and p, not G"))
+    core = nothing
+    if haskey(g, :core)
+        at = Dict(l => k for (k, l) in enumerate(g.ids))
+        core = map(g.core) do l
+            k = get(at, l, 0)
+            k == 0 && throw(ArgumentError("core animal $(repr(l)) is not among the genotyped ids"))
+            k
+        end
+        allunique(core) || throw(ArgumentError("a core animal is listed twice"))
+    end
+    ped = (sire = pedmap.sire, dam = pedmap.dam)
+    H = if hasG
+        hinv(ped, g.G, pos; core = core, hkw...)
+    elseif core === nothing
+        hinv(ped, grm(g.gt, g.p; gkw...), pos; hkw...)
+    else
+        hinv_apy(ped, g.gt, g.p, pos, core; gkw..., hkw...)
+    end
+    SparseMatrixCSC{Float64,Int}(H)
 end
 
 _isknown(v) = !(ismissing(v) || v === nothing || (v isa AbstractFloat && isnan(v)))

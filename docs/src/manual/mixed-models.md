@@ -102,12 +102,31 @@ m2 = animal_model(data; traits = :wwg, fixed = :sex,
 blup(m2).random[1]
 ```
 
+For single-step GBLUP, the term `:id => (:H, G0)` uses
+``\mathbf{H}^{-1} = \mathbf{A}^{-1} + \operatorname{diag}(0,
+\tau\mathbf{G}^{*-1} - \omega\mathbf{A}_{22}^{-1})`` from
+`RelationshipMatrices.hinv`, with ``\mathbf{G}^* = (1 - \delta)\mathbf{G} +
+\delta\mathbf{A}_{22}``. The keyword `genomic` names the genotyped animals
+and gives either ``\mathbf{G}`` or the genotypes and base allele
+frequencies; with a `core` set and genotypes, the APY inverse is computed
+by `hinv_apy` without any ``n_2 \times n_2`` matrix. Here animals 5 to 8
+are genotyped (made-up dosages at 6 loci):
+
+```@example am
+gt = Int8[0 1 2 1; 1 1 0 2; 2 1 1 0; 0 2 1 1; 1 0 2 1; 2 1 0 1]
+p = vec(sum(gt; dims = 2)) ./ 8
+m3 = animal_model(data; traits = :wwg, fixed = :sex, random = [:id => (:H, 20.0)],
+                  ped = ped, genomic = (ids = 5:8, gt = gt, p = p, delta = 0.1), R0 = 40.0)
+blup(m3).random[1]
+```
+
 [`reml`](@ref)`(m)` estimates the covariances from the model's starting
 values, and `animal_model(m, r)` returns the model with the estimates,
 ready for [`blup`](@ref). [`mme`](@ref)`(m)` gives the equations for the
 lower-level functions ([`pev_candidates`](@ref), the iterative solvers,
-…). Random regressions, unknown parent groups, heterogeneous residuals
-and random effects on some traits only are not built by `animal_model`;
+…). Random regressions, unknown parent groups (also in ``\mathbf{H}^{-1}``),
+heterogeneous residuals and random effects on some traits only are not
+built by `animal_model`;
 they use [`RandomEffect`](@ref) and [`mme`](@ref) directly.
 
 ---

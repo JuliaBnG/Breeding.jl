@@ -109,6 +109,81 @@
         @test animal_model(m1, r1).residual.σ² == r1.σ²e
     end
 
+    @testset "single step (K = :H)" begin
+        rng = Xoshiro(23)
+        N, n2, nlc = 40, 20, 300
+        sire = [i <= 8 ? 0 : rand(rng, 1:min(i - 1, 20)) for i = 1:N]
+        dam = [i <= 8 ? 0 : rand(rng, 1:min(i - 1, 20)) for i = 1:N]
+        lab = ["x$(i)" for i = 1:N]
+        P = DataFrame(id = lab[end:-1:1], sire = [s == 0 ? "" : lab[s] for s in sire[end:-1:1]],
+                      dam = [d == 0 ? "" : lab[d] for d in dam[end:-1:1]])
+        g = collect(21:40)                                 # genotyped animals
+        gt = Int8.(rand(rng, 0:2, nlc, n2))
+        p = vec(sum(gt; dims = 2)) ./ 2n2
+        G = grm(gt, p)
+        δ = 0.05
+        # H by Legarra et al. (2009), with G* = (1 - δ)G + δA₂₂
+        A = nrm(sire, dam)
+        u = setdiff(1:N, g)
+        A22 = A[g, g]
+        Gs = (1 - δ) .* G .+ δ .* A22
+        D = Gs - A22
+        B = A[u, g] / A22
+        H = copy(A)
+        H[u, u] += B * D * B'
+        H[u, g] += B * D
+        H[g, u] += D * B'
+        H[g, g] += D
+        dat = DataFrame(id = lab[11:N], y = randn(rng, N - 10), sex = rand(rng, ["F", "M"], N - 10))
+        kw = (; traits = :y, fixed = :sex, ped = P, R0 = 2.0)
+        m = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                         genomic = (ids = lab[g], G = G, delta = δ))
+        o = [findfirst(==(l), m.levels[1]) for l in lab]  # pedigree order → model order
+        @test Matrix(m.effects[1].Kinv)[o, o] ≈ inv(H)
+        mr = animal_model(dat; kw..., random = [:id => ((sparse(inv(H)), lab), 1.0)])
+        @test blup(m).random[1].id_y[o] ≈ blup(mr).random[1].id_y
+        # with every animal genotyped and G = A, single step is pedigree BLUP
+        mA = animal_model(dat; kw..., random = [:id => (:A, 1.0)])
+        mH = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                          genomic = (ids = lab, G = A[:, :]))
+        @test blup(mH).solutions ≈ blup(mA).solutions
+        # from the genotypes: the same; APY with every genotyped animal in the core: exact
+        mg = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                          genomic = (ids = lab[g], gt = gt, p = p, delta = δ))
+        @test mg.effects[1].Kinv ≈ m.effects[1].Kinv
+        ma = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                          genomic = (ids = lab[g], gt = gt, p = p, delta = δ, core = lab[g]))
+        @test ma.effects[1].Kinv ≈ m.effects[1].Kinv
+        # a smaller core, τ and ω: as RelationshipMatrices computes them
+        gk = (ids = lab[g], gt = gt, p = p, delta = δ, core = lab[g[1:8]], tau = 0.9, omega = 0.7)
+        mc = animal_model(dat; kw..., random = [:id => (:H, 1.0)], genomic = gk)
+        oP = [findfirst(==(l), lab) for l in mc.levels[1]]
+        Hc = hinv(sire, dam, G, g; delta = δ, core = 1:8, tau = 0.9, omega = 0.7)
+        @test Matrix(mc.effects[1].Kinv) ≈ Matrix(Hc)[oP, oP]
+        mc2 = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                           genomic = (ids = lab[g], G = G, delta = δ, core = lab[g[1:8]],
+                                     tau = 0.9, omega = 0.7))
+        @test mc2.effects[1].Kinv ≈ mc.effects[1].Kinv
+        # errors
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)])
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = ["nope"], G = ones(1, 1)))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, gt = gt, p = p))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, lambda = 1))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, core = ["x1"]))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, core = [lab[g[1]], lab[g[1]]]))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, gt = gt))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], gt = gt))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, maf = 0.05))
+    end
+
     @testset "errors" begin
         P = DataFrame(id = 1:8, sire = SIRE, dam = DAM)
         d = DataFrame(id = CALF, sex = SEX, wwg = WWG, grp = SEX)
