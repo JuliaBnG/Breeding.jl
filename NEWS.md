@@ -1,6 +1,24 @@
 # Breeding.jl release notes
 
-## v0.5.0 (unreleased)
+## v0.5.1 (2026-11-29)
+
+### New
+
+- Single-step GBLUP in `animal_model`: the random term
+  `col => (:H, G0)` uses ``H^{-1}`` over the animals of the pedigree,
+  with the genotyped animals given by the keyword `genomic = (ids, G)` or
+  `(ids, gt, p)` and the options `delta`, `tau`, `omega`, `tune`, `core`
+  (labels of the core animals; APY) and, for genotypes, `method`, `maf`
+  and `loci`. ``H^{-1}`` comes from `RelationshipMatrices.hinv`, or from
+  `hinv_apy` with genotypes and a core, which forms no
+  ``n_2 \times n_2`` matrix.
+
+### Breaking changes
+
+- None. Compat: RelationshipMatrices 0.7.7 required (`hinv_apy`, and the
+  `maf` and `loci` options of `grm`).
+
+## v0.5.0 (2026-11-26)
 
 ### New
 
