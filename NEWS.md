@@ -1,5 +1,49 @@
 # Breeding.jl release notes
 
+## v0.7.1 (2026-12-06)
+
+### New
+
+- Half-t priors on standard deviations, `prior = :half_t` with `νt`
+  (default 1, half-Cauchy) and required scales: `gibbs` (residual and
+  single-component effects, `Ae`, `Au`) and `bayes_snp` BayesC/Cπ
+  (`Ae`, `Ag`). Random-effect variances by parameter expansion (Gelman,
+  2006), residual variances by the auxiliary variable of Huang and Wand
+  (2013).
+- `block_mean = true` in `gibbs`: an exact Gibbs draw along the direction
+  in which fixed effects and the mean of each random effect trade off.
+  Without it, when σ²u ≫ σ²e, the intercept hardly moves (ESS 2 in
+  20 000 rounds in a test case) and σ²u is under-estimated by about
+  (q − 1)/q.
+- `save_loglik = true` in `gibbs`, `gibbs_mt` and `bayes_snp` stores the
+  pointwise log-likelihood in `SamplerChains.loglik`; `waic`, `psis_loo`
+  (Pareto-smoothed importance sampling with Pareto k̂, as in the R
+  package loo) and `elpd_compare`.
+- `ppc` (a `NamedTuple` of statistics) in `gibbs` and `bayes_snp` saves
+  statistics of replicated data; `ppc_pvalues` gives posterior predictive
+  p-values. Neither `save_loglik` nor `ppc` changes the posterior draws.
+- `SamplerChains` has a third field, `loglik`; the two-argument
+  constructor is kept.
+
+### Validation
+
+- Posterior means of σ²u and σ²e against 2-D quadrature of the exact
+  posterior (uniform, half-Cauchy, half-t(3) and scaled-inverse-χ²
+  priors; moderate and near-zero σ²u; `gibbs` and `bayes_snp` :C):
+  |z| ≤ 1.6 in all eight cases.
+- `psis_loo` reproduces PSIS.jl (k̂ and pointwise elpd to 1e-10) and the
+  closed-form exact LOO of a Gaussian model with known variances (within
+  0.1 of elpd).
+- Simulation-based calibration, 1000 replicates: uniform ranks for
+  σ²g, σ²e, π and SNP effects in `bayes_snp` :C and :Cπ with half-t
+  priors, and for σ²u and σ²e in `gibbs` with half-Cauchy priors and
+  `block_mean = true`.
+
+### Unchanged
+
+- Default calls, seeded, give bit-for-bit the results of 0.7.0 (and of
+  0.6.0 for one chain).
+
 ## v0.7.0 (2026-12-06)
 
 ### New
