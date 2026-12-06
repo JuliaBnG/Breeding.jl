@@ -9,6 +9,14 @@ using Test
 using Aqua
 using BnGStructs: Trait, Haplotype, Genotype
 
+# A matrix seen only through size, mul! and diag (tests of the matrix-free MME)
+struct OpWrap
+    K::SparseMatrixCSC{Float64,Int}
+end
+Base.size(o::OpWrap, d::Integer...) = size(o.K, d...)
+LinearAlgebra.mul!(Y::AbstractVecOrMat, o::OpWrap, X::AbstractVecOrMat) = mul!(Y, o.K, X)
+LinearAlgebra.diag(o::OpWrap) = diag(o.K)
+
 # A⁻¹ from RelationshipMatrices for parent vectors
 ainv_ref(s, d) = Matrix(ainv(DataFrame(sire = s, dam = d)))
 
@@ -50,4 +58,5 @@ a = RandomEffect(Z, sparse(Ai), 20.0)
     include("mcmc2.jl")
     include("mcmc3.jl")
     include("packed.jl")
+    include("mme-operator.jl")
 end

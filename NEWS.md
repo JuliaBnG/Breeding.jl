@@ -1,5 +1,44 @@
 # Breeding.jl release notes
 
+## v0.7.4 (2026-12-06)
+
+### New
+
+- Matrix-free relationship matrices in the mixed-model equations
+  (roadmap Decision 14, step 2):
+  - `RandomEffect(Z, Kinv, σ²)` (and the multi-component form) accepts
+    any operator with `size`, `mul!` and `diag` as `Kinv`, e.g.
+    `RelationshipMatrices.HinvAPYOperator` (RelationshipMatrices ≥ 0.7.13).
+  - `mme` then returns an `MMEOperator`. It stores the data part and
+    the penalties of matrix effects, and applies `G₀⁻¹ ⊗ K⁻¹` in each
+    product, with one operator call per iteration for all components.
+    The stored part is multiplied with threads.
+  - `solve_mme(::MMEOperator)` solves by PCG with a block-Jacobi
+    preconditioner (`Breeding.BlockJacobi`: one `m × m` block per
+    level, e.g. direct and maternal effects of an animal; or
+    `precond = :jacobi`).
+  - Keywords are `zero` (constraints, by masking), `x0` (warm start),
+    `tol = 1e-8` and `maxiter = 10_000`. With `info = true` it returns
+    `(x, iterations, conv, converged)`. Stopping at `maxiter` gives a
+    warning.
+- `pcg(A, b; M)` accepts a callable preconditioner `M(z, r)` as well as
+  a diagonal.
+
+### Changed
+
+- `reml` and `gibbs` throw an `ArgumentError` for an operator `Kinv`,
+  because they need the matrix.
+
+### Validation
+
+- Operator and explicit equations give the same solutions, to 1e-8
+  (single trait), 1e-7 relative (direct–maternal with weights and a
+  zero constraint), and with an operator effect next to a matrix
+  effect. ssGBLUP with `HinvAPYOperator` equals ssGBLUP with
+  `hinv_apy`.
+- Block Jacobi takes no more iterations than Jacobi on the
+  direct–maternal model.
+
 ## v0.7.3 (2026-12-06)
 
 ### New

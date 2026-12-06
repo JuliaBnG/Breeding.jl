@@ -138,6 +138,10 @@ preconditioner) must be given. Convergence is ``\\|b - Ax\\| / \\|b\\|``
 (`criterion = :residual`) or Mrode's change criterion
 (`criterion = :change`).
 
+`M` is the diagonal of the preconditioner (a vector), or a callable
+`M(z, r)` that overwrites `z` with ``\\mathbf{M}^{-1}\\mathbf{r}``, e.g. a
+block-Jacobi preconditioner.
+
 A dense BLAS matrix is multiplied as `Symmetric(A, uplo)` (BLAS
 `symv`), which reads only one triangle and halves the memory traffic
 of a large SNP-BLUP system; only that triangle of `A` needs to be
@@ -155,14 +159,16 @@ function pcg(
     history = false,
 )
     n = length(b)
-    Minv = 1 ./ Vector{Float64}(M === nothing ? diag(A) : M)
+    Minv = M === nothing ? 1 ./ Vector{Float64}(diag(A)) :
+           M isa AbstractVector ? 1 ./ Vector{Float64}(M) : M
     A = _symop(A, uplo)
     x = Vector{Float64}(x0)
     xold = copy(x)
     v = similar(x)
     _amul!(v, A, x)
     e = b .- v                 # residual
-    z = Minv .* e
+    z = similar(e)
+    _prec!(z, Minv, e)
     d = copy(z)
     ez = dot(e, z)
     nb = norm(b)
@@ -180,7 +186,7 @@ function pcg(
         history && push!(hist, copy(x))
         conv = criterion == :change ? _conv(x, xold) : (nb == 0 ? norm(e) : norm(e) / nb)
         conv < tol && break
-        @. z = Minv * e
+        _prec!(z, Minv, e)
         ez_new = dot(e, z)
         β = ez_new / ez
         ez = ez_new
@@ -191,6 +197,9 @@ end
 
 _symop(A::StridedMatrix{<:LinearAlgebra.BlasFloat}, uplo) = Symmetric(A, Symbol(uplo))
 _symop(A, uplo) = A
+
+_prec!(z, Minv::AbstractVector, e) = (@. z = Minv * e; z)
+_prec!(z, M, e) = M(z, e)
 
 _amul!(v, A::AbstractMatrix, d) = mul!(v, A, d)
 _amul!(v, A, d) = A(v, d)

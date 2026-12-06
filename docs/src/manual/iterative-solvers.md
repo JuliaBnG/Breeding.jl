@@ -66,6 +66,30 @@ For dense BLAS matrices, `pcg` evaluates products via `Symmetric(A,
 uplo)` (BLAS `symv`), reading only one triangle (`uplo = :L` by default)
 and halving memory bandwidth for large SNP-BLUP systems.
 
+## Matrix-free relationship matrices
+
+When ``\mathbf{K}^{-1}`` is too large to store, as with the APY
+``H^{-1}`` of single-step GBLUP for many genotyped animals, a
+[`RandomEffect`](@ref) can take an operator instead of a matrix. The
+operator only needs `size`, `mul!` and `diag`; an example is
+`RelationshipMatrices.HinvAPYOperator`, which holds the factors of
+``H^{-1}`` but not the matrix itself. [`mme`](@ref) then returns an
+[`MMEOperator`](@ref). It stores the data part and applies
+``\mathbf{G}_0^{-1} \otimes \mathbf{K}^{-1}`` in each product, with one
+operator call per iteration for all components (for example, direct
+and maternal effects).
+
+```julia
+op = RelationshipMatrices.hinv_apy_operator(ped, gt, p, genotyped, core; delta = 0.05)
+m = mme(y, X, [RandomEffect(Z, op, σ²a)]; σ²e = σ²e)
+r = solve_mme(m; x0 = previous, tol = 1e-8, info = true)   # (x, iterations, conv, converged)
+```
+
+[`solve_mme`](@ref) uses PCG with a block-Jacobi preconditioner
+(`precond = :block`, [`Breeding.BlockJacobi`](@ref)), which has one
+`m × m` block per level of each random effect. A solve that stops at
+`maxiter` without converging gives a warning.
+
 ---
 
 ## Iteration-on-Data (IOD)
