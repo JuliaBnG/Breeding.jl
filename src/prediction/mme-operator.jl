@@ -1,0 +1,157 @@
+# Matrix-free mixed-model equations (roadmap Decision 14, step 2):
+# products, block-Jacobi preconditioner, and PCG through `pcg`.
+
+# v = S d for a symmetric CSC S (full storage), threaded over columns:
+# v_j = S[:, j]' d.
+function _symspmul!(v::AbstractVector, S::SparseMatrixCSC, d::AbstractVector)
+    rv, nz = rowvals(S), nonzeros(S)
+    Threads.@threads for j in 1:size(S, 2)
+        acc = 0.0
+        @inbounds for k in nzrange(S, j)
+            acc += nz[k] * d[rv[k]]
+        end
+        @inbounds v[j] = acc
+    end
+    return v
+end
+
+# C d for the MME, with the equations in `mask` (constrained to zero) left out.
+function _mme_mul!(v, m::MMEOperator, d, mask::BitVector, bufs)
+    _symspmul!(v, m.lhs, d)
+    for (o, (X, Y)) in zip(m.ops, bufs)
+        X .= reshape(view(d, o.rng), o.q, o.m)
+        mul!(Y, o.K, X)                                    # K⁻¹ X, one call for all components
+        vv = reshape(view(v, o.rng), o.q, o.m)
+        o.m == 1 ? (vv .+= o.Gi[1] .* Y) : mul!(vv, Y, o.Gi, 1.0, 1.0)
+    end
+    v[mask] .= 0.0
+    return v
+end
+
+"""
+    BlockJacobi
+
+Block-Jacobi preconditioner for mixed-model equations: the inverse of
+the `m × m` block of each level of every random effect with `m`
+components (the level's rows of the data part plus the penalty), and of
+the diagonal elsewhere. Called as `P(z, r)`, it overwrites `z` with
+``\\mathbf{M}^{-1}\\mathbf{r}``; equations constrained to zero get zero.
+"""
+struct BlockJacobi
+    dinv::Vector{Float64}                       # scalar equations; 0 where a block applies
+    groups::Vector{Tuple{Int,Int,Int,Array{Float64,3}}}   # (first equation, q, m, inverses m × m × q)
+end
+
+function (P::BlockJacobi)(z::AbstractVector, r::AbstractVector)
+    @. z = P.dinv * r
+    for (s, q, m, B) in P.groups
+        Threads.@threads for l in 1:q
+            @inbounds for c in 1:m
+                acc = 0.0
+                for c2 in 1:m
+                    acc += B[c, c2, l] * r[s+(c2-1)*q+l-1]
+                end
+                z[s+(c-1)*q+l-1] = acc
+            end
+        end
+    end
+    return z
+end
+
+function _block_jacobi(m::MMEOperator, mask::BitVector, kind::Symbol)
+    n = length(m.rhs)
+    d = Vector(diag(m.lhs))
+    opd = Dict{Int,Vector{Float64}}()                       # diag(K⁻¹) of operator effects
+    for (k, r) in enumerate(m.effects)
+        _isop(r) && (opd[k] = Vector{Float64}(LinearAlgebra.diag(r.Kinv)))
+    end
+    groups = Tuple{Int,Int,Int,Array{Float64,3}}[]
+    ops = Dict(o.rng => o for o in m.ops)
+    for (k, r) in enumerate(m.effects)
+        rng, q, nc = m.blocks[k+1], nlevels(r), ncomponents(r)
+        o = get(ops, rng, nothing)
+        if kind == :jacobi || nc == 1
+            if o !== nothing
+                for c in 1:nc
+                    @views d[rng[(c-1)*q+1:c*q]] .+= o.Gi[c, c] .* opd[k]
+                end
+            end
+            continue
+        end
+        B = zeros(nc, nc, q)
+        s = first(rng)
+        for l in 1:q, c in 1:nc, c2 in 1:nc
+            i, j = s + (c - 1) * q + l - 1, s + (c2 - 1) * q + l - 1
+            B[c, c2, l] = m.lhs[i, j] + (o === nothing ? 0.0 : o.Gi[c, c2] * opd[k][l])
+        end
+        for l in 1:q
+            Bl = view(B, :, :, l)
+            idx = [s + (c - 1) * q + l - 1 for c in 1:nc]
+            z = mask[idx]
+            for c in findall(z)                               # constrained: identity, then 0
+                Bl[c, :] .= 0.0; Bl[:, c] .= 0.0; Bl[c, c] = 1.0
+            end
+            Bl .= inv(Symmetric(Matrix(Bl)))
+            for c in findall(z)
+                Bl[c, c] = 0.0
+            end
+        end
+        push!(groups, (s, q, nc, B))
+        d[rng] .= Inf                                         # dinv = 0 on block equations
+    end
+    dinv = [mask[i] ? 0.0 : 1 / d[i] for i in 1:n]
+    any(!isfinite, dinv) && throw(ArgumentError("zero diagonal in the MME: constrain those equations with `zero`"))
+    return BlockJacobi(dinv, groups)
+end
+
+"""
+    solve_mme(m::MMEOperator; zero = Int[], method = :pcg, precond = :block,
+              x0 = nothing, tol = 1e-8, maxiter = 10_000, criterion = :residual,
+              info = false)
+
+Solve matrix-free mixed-model equations by preconditioned conjugate
+gradients. The stored part is multiplied with threads, and each operator
+``\\mathbf{K}^{-1}`` is applied once per iteration (to all of its
+components together).
+
+- `precond = :block` (default): [`BlockJacobi`](@ref), one `m × m` block
+  per level of each random effect with `m` components (e.g. direct and
+  maternal effects of an animal); `:jacobi`: the diagonal.
+- `zero`: equations constrained to zero (left out of the iteration).
+- `x0`: starting values, e.g. the previous evaluation's solutions.
+- Convergence: ``\\|b - Cx\\|/\\|b\\| <`` `tol` (`criterion = :residual`)
+  or Mrode's change criterion (`:change`).
+
+Returns the solutions, or with `info = true` the named tuple
+`(x, iterations, conv, converged)`. A solve that stops at `maxiter`
+without converging gives a warning.
+"""
+function solve_mme(
+    m::MMEOperator;
+    zero = Int[],
+    method::Symbol = :pcg,
+    precond::Symbol = :block,
+    x0 = nothing,
+    tol::Real = 1e-8,
+    maxiter::Integer = 10_000,
+    criterion::Symbol = :residual,
+    info::Bool = false,
+)
+    method == :pcg || throw(ArgumentError("an MMEOperator is solved by method = :pcg only"))
+    precond in (:block, :jacobi) || throw(ArgumentError("precond must be :block or :jacobi"))
+    n = length(m.rhs)
+    mask = falses(n)
+    mask[collect(Int, zero)] .= true
+    P = _block_jacobi(m, mask, precond)
+    bufs = [(zeros(o.q, o.m), zeros(o.q, o.m)) for o in m.ops]
+    A = (v, d) -> _mme_mul!(v, m, d, mask, bufs)
+    b = copy(m.rhs)
+    b[mask] .= 0.0
+    xs = x0 === nothing ? zeros(n) : Vector{Float64}(x0)
+    length(xs) == n || throw(DimensionMismatch("x0 must have length $n"))
+    xs[mask] .= 0.0
+    x, it, conv = pcg(A, b; M = P, x0 = xs, tol, maxiter, criterion)
+    ok = conv < tol
+    ok || @warn "solve_mme: PCG stopped at maxiter = $maxiter without converging (criterion $conv ≥ tol = $tol)"
+    return info ? (x = x, iterations = it, conv = conv, converged = ok) : x
+end

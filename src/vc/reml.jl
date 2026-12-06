@@ -394,6 +394,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
               σ²e = nothing, residual = nothing, method::Symbol = :ai, param::Symbol = :natural,
               zero = Int[], fix = Int[], equal = Vector{Int}[], tol = 1e-8, ltol = nothing,
               ntol = nothing, maxiter = 200, maxhalve = 10, maxstep = 5.0, backend::Symbol = :auto)
+    _check_matrix_kinv(effects, "reml")
     method in (:ai, :em) || throw(ArgumentError("method must be :ai or :em"))
     param in (:natural, :cholesky) || throw(ArgumentError("param must be :natural or :cholesky"))
     backend in (:auto, :dense, :sparse) || throw(ArgumentError("backend must be :auto, :dense or :sparse"))

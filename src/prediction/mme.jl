@@ -15,6 +15,12 @@ contributing ``\\sum_c \\mathbf{Z}_c \\mathbf{u}_c`` to the records.
 ``\\mathbf{K}^{-1}`` (`q × q`; e.g. ``A^{-1}``, ``G^{-1}``, ``H^{-1}``,
 ``D^{-1}`` or `I`) and `G0` is the `m × m` covariance among components.
 
+`Kinv` may also be a linear operator that is not stored as a matrix,
+e.g. `RelationshipMatrices.HinvAPYOperator`. It must support
+`size(K, 1)`, `mul!(Y, K, X)` for a matrix `X` with `m` columns, and
+`diag(K)`. [`mme`](@ref) then returns an [`MMEOperator`](@ref), solved
+by PCG.
+
 This covers, among others:
 
 - one component: animal, sire, permanent environment, litter, SNP, …;
@@ -28,7 +34,7 @@ Solutions are ordered component-major (all levels of component 1,
 then component 2, …), matching ``\\mathbf{G}_0^{-1} \\otimes
 \\mathbf{K}^{-1}``.
 """
-struct RandomEffect{TK<:AbstractMatrix{Float64}}
+struct RandomEffect{TK}
     Z::SparseMatrixCSC{Float64,Int}  # nobs × (m⋅q), component-major
     Kinv::TK                         # q × q
     G0::Matrix{Float64}              # m × m
@@ -38,6 +44,15 @@ end
 _kinv(Kinv::UniformScaling, q) = sparse(Float64(Kinv.λ) * I, q, q)
 _kinv(Kinv::SparseMatrixCSC, q) = SparseMatrixCSC{Float64,Int}(Kinv)
 _kinv(Kinv::AbstractMatrix, q) = Matrix{Float64}(Kinv)
+function _kinv(Kinv, q)                      # a matrix-free operator, used as given
+    applicable(size, Kinv, 1) && hasmethod(LinearAlgebra.diag, Tuple{typeof(Kinv)}) &&
+        hasmethod(mul!, Tuple{Matrix{Float64},typeof(Kinv),Matrix{Float64}}) ||
+        throw(ArgumentError("Kinv must be a matrix, I, or an operator with size, mul! and diag"))
+    return Kinv
+end
+_isop(r::RandomEffect) = !(r.Kinv isa AbstractMatrix)
+_check_matrix_kinv(effects, what) = any(_isop, effects) && throw(ArgumentError(
+    "$what needs every Kinv as a matrix; an operator Kinv is only supported by mme and solve_mme (PCG)"))
 
 function RandomEffect(
     Zs::AbstractVector{<:AbstractMatrix},
@@ -80,6 +95,40 @@ struct MME{TE}
     scale::Float64
 end
 
+# The penalty G₀⁻¹ ⊗ K⁻¹ of an effect whose K⁻¹ is an operator: equations
+# `rng` (q levels × m components, component-major), G₀⁻¹ already scaled.
+struct _OpPenalty{TK}
+    rng::UnitRange{Int}
+    q::Int
+    m::Int
+    Gi::Matrix{Float64}
+    K::TK
+end
+
+"""
+    MMEOperator
+
+Mixed-model equations returned by [`mme`](@ref) when some random effect
+has a matrix-free ``\\mathbf{K}^{-1}`` (an operator with `mul!` and
+`diag`, e.g. `RelationshipMatrices.HinvAPYOperator`). Fields: `lhs`, the
+stored part (the data part ``\\mathbf{W'R^{-1}W}`` plus the penalties of
+the effects with matrix ``\\mathbf{K}^{-1}``), `rhs`, `blocks`,
+`effects`, `scale` as in [`MME`](@ref), and `ops`, the operator penalties.
+``\\mathbf{C}x`` is the stored part times `x` plus, per operator
+effect, ``(\\mathbf{G}_0^{-1} \\otimes \\mathbf{K}^{-1})x``, computed
+as one product of ``\\mathbf{K}^{-1}`` with the `q × m` matrix of `x`.
+Solve with [`solve_mme`](@ref) (PCG only); [`solutions`](@ref) splits the
+result.
+"""
+struct MMEOperator{TE}
+    lhs::SparseMatrixCSC{Float64,Int}
+    rhs::Vector{Float64}
+    blocks::Vector{UnitRange{Int}}
+    effects::TE
+    scale::Float64
+    ops::Vector{_OpPenalty}
+end
+
 """
     mme(y, X, effects; σ²e = nothing, Rinv = nothing) -> MME
 
@@ -103,6 +152,11 @@ Set up Henderson's mixed-model equations for
 
 `X` may have zero columns; `effects` is a vector of
 [`RandomEffect`](@ref)s (possibly empty). All products are sparse.
+
+If any effect has an operator `Kinv` (not a matrix), the result is an
+[`MMEOperator`](@ref): the data part and the penalties of the other
+effects are stored, and that effect's ``\\mathbf{G}_0^{-1} \\otimes
+\\mathbf{K}^{-1}`` is applied in each product.
 """
 function mme(
     y::AbstractVector,
@@ -133,13 +187,20 @@ function mme(
     end
     blocks = UnitRange{Int}[1:size(X, 2)]
     pen = SparseMatrixCSC{Float64,Int}[spzeros(size(X, 2), size(X, 2))]
+    ops = _OpPenalty[]
     for r in effects
         start = last(blocks[end]) + 1
         push!(blocks, start:(start+size(r.Z, 2)-1))
-        Gi = inv(Symmetric(r.G0)) .* scale
-        push!(pen, kron(sparse(Gi), r.Kinv isa SparseMatrixCSC ? r.Kinv : sparse(r.Kinv)))
+        Gi = Matrix(inv(Symmetric(r.G0)) .* scale)
+        if _isop(r)
+            push!(ops, _OpPenalty(blocks[end], nlevels(r), ncomponents(r), (Gi + Gi') ./ 2, r.Kinv))
+            push!(pen, spzeros(size(r.Z, 2), size(r.Z, 2)))
+        else
+            push!(pen, kron(sparse(Gi), r.Kinv isa SparseMatrixCSC ? r.Kinv : sparse(r.Kinv)))
+        end
     end
     lhs += blockdiag(pen...)
+    isempty(ops) || return MMEOperator(dropzeros!(lhs), rhs, blocks, effects, scale, ops)
     MME(dropzeros!(lhs), rhs, blocks, effects, scale)
 end
 
@@ -432,7 +493,7 @@ end
 Split a solution vector into fixed effects and, per random effect, a
 `q × m` matrix (levels in rows, components in columns).
 """
-function solutions(m::MME, x::AbstractVector)
+function solutions(m::Union{MME,MMEOperator}, x::AbstractVector)
     fixed = x[m.blocks[1]]
     random = [
         reshape(x[m.blocks[k+1]], nlevels(r), ncomponents(r)) for

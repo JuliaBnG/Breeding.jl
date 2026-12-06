@@ -19,6 +19,7 @@ blup
 ```@docs
 RandomEffect
 MME
+MMEOperator
 mme
 solve_mme
 solutions
@@ -33,6 +34,7 @@ reliability
 
 ```@docs
 pcg
+Breeding.BlockJacobi
 gauss_seidel
 jacobi
 AnimalModelIOD

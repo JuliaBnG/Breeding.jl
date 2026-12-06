@@ -258,6 +258,7 @@ function gibbs(
     ppc::NamedTuple = (;),
     rng::AbstractRNG = Random.default_rng(),
 )
+    _check_matrix_kinv(effects, "gibbs")
     n = length(y)
     yv = Vector{Float64}(y)
     W = SparseMatrixCSC{Float64,Int}(hcat(sparse(X), (r.Z for r in effects)...))
