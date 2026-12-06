@@ -1,5 +1,31 @@
 # Breeding.jl release notes
 
+## v0.7.3 (2026-12-06)
+
+### New
+
+- Packed genotypes in `bayes_snp`: `PackedGenotypes(M)` stores dosages at
+  2 bits per genotype (SNP-major), and a phased `BnGStructs.Genotype` is
+  read as dosages per locus (alleles 2i − 1 and 2i). Columns are unpacked
+  one at a time into an `n`-vector, with no dense copy; results equal the
+  dense path bit for bit (all methods; `g0 = 0`). At n = 5000, m = 500 000
+  (BayesC, one thread): 0.06 GiB allocated and 0.74 s per round, against
+  18.7 GiB and 0.79 s for a dense `Int8` input.
+
+### Fixed
+
+- `bayes_snp` allocated about 600 bytes per SNP update for every method:
+  the BayesB likelihood closure captured σ²e, which boxed it for the whole
+  chain. Now a function; 32 % faster per round at m = 500 000, results
+  unchanged bit for bit.
+
+### Changed
+
+- A `BnGStructs.Genotype` passed to `bayes_snp` is now read as `n × m`
+  dosages; before, as an `n × 2m` matrix of 0/1 alleles, each allele a
+  "SNP". `bayes_snp` now checks that `y`, `X` and `Z` have the same
+  number of rows.
+
 ## v0.7.2 (2026-12-06)
 
 ### New

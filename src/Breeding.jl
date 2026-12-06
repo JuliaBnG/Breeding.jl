@@ -66,7 +66,7 @@ export ResidualStructure, Homogeneous, HetClasses, MultiTrait
 export gibbs_sweep!, gibbs, gibbs_mt, GibbsResult
 export center_genotypes, snp_from_gblup, gblup_index, base_allele_frequencies, pseudo_snps
 export zpz!, zpz_hap!
-export bayes_snp, BayesResult
+export bayes_snp, BayesResult, PackedGenotypes
 export threshold_model, ThresholdResult, category_probabilities
 export joint_binary_quantitative, JointBinaryResult
 export mendelian_precision, ebv_partition, ebv_partition_mt, ram_design, ram_backsolve
