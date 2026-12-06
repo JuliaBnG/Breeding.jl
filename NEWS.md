@@ -1,5 +1,36 @@
 # Breeding.jl release notes
 
+## v0.7.2 (2026-12-06)
+
+### New
+
+- BayesR (Erbe et al., 2012), `bayes_snp(…; method = :R)`: classes `γ`
+  (default 0, 10⁻⁴, 10⁻³, 10⁻²) with `g_j | δ_j = k ~ N(0, γ_k σ²A /
+  (2p_jq_j))`, so a SNP of class k explains γ_k of σ²A under
+  Hardy–Weinberg; class probabilities with a Dirichlet prior
+  (`dirichlet`, default all ones); σ²A with the scaled-inverse-χ² or the
+  half-t prior. Monomorphic SNPs are left out. The chains hold `π[k]`.
+- `freq`: allele frequencies for the BayesR scaling, for centred `Z` or
+  known base frequencies (default: column means of `Z` over 2).
+- `estimate_variances = false` in `bayes_snp` (BayesC, Cπ, R): σ²e, σ²g
+  and π stay at their starting values, and chains are not overdispersed.
+  For BayesR, `π` may be a vector of class probabilities.
+
+### Validation
+
+- With σ²A, σ²e and π fixed, posterior inclusion probabilities and SNP
+  effects agree with exact enumeration of all 4⁵ class configurations
+  (inclusion within 0.001, |z| ≤ 1.6), with uncentred and with centred
+  genotypes (`freq`).
+- Simulation-based calibration, 1000 replicates, half-t priors and
+  estimated π: uniform ranks for σ²A, σ²e, π[1], π[4] and two SNP effects
+  (p from 0.10 to 0.83).
+
+### Unchanged
+
+- Default calls of methods :A, :B, :C and :Cpi, seeded, give bit-for-bit
+  the results of 0.7.1.
+
 ## v0.7.1 (2026-12-06)
 
 ### New

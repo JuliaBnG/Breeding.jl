@@ -131,6 +131,13 @@ for the regression model $\mathbf{y} = \mathbf{Xb} + \mathbf{Zg} + \mathbf{e}$:
 - **BayesB**: a marker variance of zero with probability $\pi$, else as BayesA; each marker variance is sampled jointly with its effect by Metropolis–Hastings, using the prior as proposal (Meuwissen et al., 2001).
 - **BayesC**: Common variance across active markers with indicator variable sampling (Habier et al., 2011).
 - **BayesCπ**: BayesC with posterior sampling of the sparsity parameter $\pi \sim \operatorname{Beta}$.
+- **BayesR**: each marker in one of the classes of `γ` (default 0, 10⁻⁴,
+  10⁻³, 10⁻² of the additive variance), $g_j \mid \delta_j = k \sim
+  N(0, \gamma_k\sigma^2_A/(2p_jq_j))$, class probabilities $\boldsymbol\pi
+  \sim \operatorname{Dirichlet}$ (Erbe et al., 2012). The $2p_jq_j$
+  scaling makes $\gamma_k$ the share of $\sigma^2_A$ a marker of class $k$
+  explains, as with the standardized genotypes of Erbe et al., while the
+  dosages stay uncentred; give `freq` when `M` is centred.
 
 ```julia
 # Run BayesB with 10,000 iterations and 3,000 burn-in:
@@ -139,4 +146,16 @@ res = bayes_snp(y, X, M; method = :B, π = 0.95, niter = 10_000, burnin = 3_000)
 # Posterior mean of SNP effects and inclusion probabilities:
 g_mean = res.g
 pip = res.inclusion
+
+# BayesR, four chains, with convergence and model-comparison output:
+res_r = bayes_snp(y, X, M; method = :R, niter = 20_000, burnin = 5_000, nchains = 4,
+                  save_loglik = true)
+chain_summary(res_r.chains)      # σ²g is σ²A here; π[k] are the class probabilities
+psis_loo(res_r.chains)
 ```
+
+With `estimate_variances = false` (BayesC, Cπ and R) the variances and
+π stay at their starting values; for BayesR, `π` may then be the full
+vector of class probabilities. The multi-chain options, half-t priors
+(`prior = :half_t`, scales `Ae` and `Ag`), `save_loglik` and `ppc` are
+described under [Variance components](variance-components.md).
