@@ -66,6 +66,13 @@ gibbs
 gibbs_mt
 gibbs_sweep!
 GibbsResult
+SamplerChains
+chain_summary
+rhat
+ess_bulk
+ess_tail
+mcse_mean
+mcse_quantile
 henderson3
 sire_contrasts
 fit_mean_squares

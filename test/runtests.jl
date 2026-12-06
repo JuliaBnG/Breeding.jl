@@ -46,4 +46,5 @@ a = RandomEffect(Z, sparse(Ai), 20.0)
     include("vc.jl")
     include("reml.jl")
     include("selinv.jl")
+    include("mcmc.jl")
 end

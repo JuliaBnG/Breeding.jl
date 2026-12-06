@@ -98,6 +98,26 @@ res = gibbs(y, X, [a]; σ²e = 40.0, niter = 10_000, burnin = 1_000, thin = 5)
 res_mt = gibbs_mt(Y_pheno, X, Z, ainv(ped); R0 = R_init, G0 = G_init, niter = 5_000, burnin = 500)
 ```
 
+### Several chains and convergence diagnostics
+
+[`gibbs`](@ref), [`gibbs_mt`](@ref) and [`bayes_snp`](@ref) run `nchains`
+chains (default 1) on separate threads, each with its own random stream
+seeded from `rng`; chains after the first start from overdispersed
+variances. With one chain, `rng` is used directly, so seeded results are
+those of earlier versions. The draws of the variance parameters, and of
+the location parameters listed in `keep`, are returned in a
+[`SamplerChains`](@ref). [`chain_summary`](@ref) gives, per parameter, the
+posterior mean and quantiles, the Monte Carlo standard error, the bulk and
+tail effective sample sizes and the rank-normalized split-$\hat R$ of
+Vehtari et al. (2021), as implemented in Stan, and flags parameters with
+$\hat R > 1.01$ or an ESS below 400.
+
+```julia
+res = gibbs(y, X, [a]; σ²e = 40.0, niter = 6_000, burnin = 1_000, nchains = 4, keep = [1])
+chain_summary(res.chains)
+rhat(res.chains["G0[1][1,1]"]), ess_bulk(res.chains["G0[1][1,1]"])
+```
+
 ---
 
 ## Henderson's Method 3 (ANOVA)
