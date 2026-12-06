@@ -70,6 +70,13 @@ With `estimate_variances = false` (methods `:C`, `:Cpi` and `:R`),
 ``\\sigma^2_e``, ``\\sigma^2_g`` (``\\sigma^2_A``) and ``\\pi`` stay at their starting
 values.
 
+`Z` may be a dense matrix of dosages (copied once to `Float64`), a
+[`PackedGenotypes`](@ref) (2 bits per genotype), or a phased
+`BnGStructs.Genotype` (dosage of locus ``i``: alleles ``2i-1`` and
+``2i``); packed genotypes are unpacked one SNP at a time into a buffer of
+``n`` values, never into an ``n \\times m`` matrix, and give the same
+results as the dense matrix, bit for bit (for `g0 = 0`).
+
 Columns of `Z` are processed in place; the work per iteration is
 ``O(nm)`` and allocation-free.
 
@@ -121,11 +128,14 @@ function bayes_snp(
 )
     method in (:A, :B, :C, :Cpi, :R) ||
         throw(ArgumentError("method must be :A, :B, :C, :Cpi or :R"))
-    n, m = size(Z)
+    Zd = _snpsource(Z)
+    n, m = _nind(Zd), _nsnp(Zd)
+    size(X, 1) == length(y) == n ||
+        throw(DimensionMismatch("y, X and Z must have the same number of individuals"))
     nf = size(X, 2)
     Xd = Matrix{Float64}(X)
-    Zd = Matrix{Float64}(Z)
-    p = vec(mean(Zd; dims = 1)) ./ 2
+    zsum, zsq = _snpsums(Zd)
+    p = zsum ./ n ./ 2
     σ²g0 = σ²g !== nothing ? Float64(σ²g) :
            method == :R ? var(y) / 2 : var(y) / 2 / (2sum(p .* (1 .- p)))
     Sg = S === nothing ? σ²g0 * (ν - 2) / ν : Float64(S)
@@ -169,9 +179,10 @@ function bayes_snp(
         δ = trues(m)
         ve = od(σ²e === nothing ? var(y) / 2 : Float64(σ²e))
         πc = Float64(first(π))
-        e = y - Xd * b - Zd * g
+        e = y - Xd * b - _snpmul(Zd, g)
         xx = vec(sum(abs2, Xd; dims = 1))
-        zz = vec(sum(abs2, Zd; dims = 1))
+        zz = copy(zsq)
+        zbuf = zeros(n)
         sb, sg, svg, sinc = zeros(nf), zeros(m), zeros(m), zeros(m)
         sve = sπ = 0.0
         ns = 0
@@ -201,7 +212,7 @@ function bayes_snp(
             end
             k = 0
             for i = 1:m
-                zi = view(Zd, :, i)
+                zi = _snpcol(Zd, i, zbuf)
                 r = dot(zi, e) + zz[i] * g[i]                  # z'y*
                 # A SNP with z'z = 0 (monomorphic at 0 in the data) carries no
                 # information: its likelihood term is constant, so variance and
@@ -226,12 +237,10 @@ function bayes_snp(
                     vg[i] = (Sg + g[i]^2) / rand(rng, Chisq(ν + 1))   # Eqn 11.22
                 elseif method == :B
                     v = vg[i]
-                    ll(v) = informative ?
-                            (V = zz[i]^2 * v + zz[i] * ve; -0.5 * (log(V) + r^2 / V)) : 0.0
-                    l1 = ll(v)
+                    l1 = _ll_b(v, informative, zz[i], r, ve)
                     for _ = 1:nmh
                         vnew = rand(rng) < 1 - πc ? Sg / rand(rng, Chisq(ν)) : 0.0
-                        l2 = ll(vnew)
+                        l2 = _ll_b(vnew, informative, zz[i], r, ve)
                         if rand(rng) < exp(l2 - l1)
                             v, l1 = vnew, l2
                         end
@@ -352,3 +361,8 @@ function _draw_class(rng, lw)
     end
     return lastindex(lw)
 end
+
+# BayesB: log-likelihood of z'y* given the SNP variance v (a function, not a
+# closure: a closure over the reassigned σ²e boxes it for the whole chain).
+_ll_b(v, informative, zzi, r, ve) =
+    informative ? (V = zzi^2 * v + zzi * ve; -0.5 * (log(V) + r^2 / V)) : 0.0

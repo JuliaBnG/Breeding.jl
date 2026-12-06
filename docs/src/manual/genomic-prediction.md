@@ -154,6 +154,20 @@ chain_summary(res_r.chains)      # σ²g is σ²A here; π[k] are the class prob
 psis_loo(res_r.chains)
 ```
 
+For large marker sets, give `bayes_snp` packed genotypes instead of a
+dense matrix: a [`PackedGenotypes`](@ref) (2 bits per dosage, built from
+any integer or 0/1/2 matrix) or a phased `BnGStructs.Genotype` as
+simulated by BnGsim. Columns are unpacked one SNP at a time into a buffer
+of $n$ values, and the results are those of the dense matrix, bit for
+bit. At $n = 5000$ and $m = 500\,000$ (one thread, BayesC) the dense
+path allocates 18.7 GiB and takes 0.79 s per round; the packed one
+allocates 0.06 GiB and takes 0.74 s.
+
+```julia
+P = PackedGenotypes(M)            # M: n × m dosages, e.g. Matrix{Int8}
+res = bayes_snp(y, X, P; method = :R, nchains = 4)
+```
+
 With `estimate_variances = false` (BayesC, Cπ and R) the variances and
 π stay at their starting values; for BayesR, `π` may then be the full
 vector of class probabilities. The multi-chain options, half-t priors

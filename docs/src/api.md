@@ -96,6 +96,7 @@ zpz!
 zpz_hap!
 bayes_snp
 BayesResult
+PackedGenotypes
 ```
 
 ## Threshold and categorical models
