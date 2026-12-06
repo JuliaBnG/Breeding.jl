@@ -153,11 +153,20 @@ end
 Post-burn-in draws of a sampler: `draws[s, c, k]` is draw `s` of chain `c`
 for parameter `names[k]`. Read one parameter as an `ndraws × nchains`
 matrix with `ch[name]`, and summarize all with [`chain_summary`](@ref).
+`loglik[s, c, i]` is the log-likelihood of observation `i` at that draw,
+saved when the sampler is called with `save_loglik = true` (otherwise
+its third dimension is empty), for [`waic`](@ref) and
+[`psis_loo`](@ref).
 """
 struct SamplerChains
     draws::Array{Float64,3}
     names::Vector{String}
+    loglik::Array{Float64,3}
 end
+
+SamplerChains(draws::AbstractArray{<:Real,3}, names::AbstractVector{<:AbstractString}) =
+    SamplerChains(Array{Float64,3}(draws), Vector{String}(names),
+        zeros(size(draws, 1), size(draws, 2), 0))
 
 function Base.getindex(ch::SamplerChains, name::AbstractString)
     k = findfirst(==(name), ch.names)
@@ -220,5 +229,15 @@ end
 # the default value times a factor between 1/4 and 4, log-uniform.
 _overdisperse(rng, v, c) = c == 1 ? v : v * exp(log(4) * (2rand(rng) - 1))
 
-# SamplerChains from per-chain draw matrices (ndraws × nparams each).
-_chains(mats, names) = SamplerChains(permutedims(cat(mats...; dims = 3), (1, 3, 2)), names)
+# SamplerChains from per-chain draw matrices (ndraws × nparams each) and,
+# optionally, per-chain log-likelihood matrices (ndraws × nobs each).
+function _chains(mats, names, lls = nothing)
+    d = permutedims(cat(mats...; dims = 3), (1, 3, 2))
+    ll = lls === nothing || isempty(lls) || size(lls[1], 2) == 0 ?
+         zeros(size(d, 1), size(d, 2), 0) : permutedims(cat(lls...; dims = 3), (1, 3, 2))
+    return SamplerChains(d, names, ll)
+end
+
+# A random stream for posterior predictive replicates that leaves `rng`
+# untouched, so the posterior draws are the same with or without them.
+_reprng(rng) = Xoshiro(rand(copy(rng), UInt64) ⊻ 0x7070_7063_7070_7063)

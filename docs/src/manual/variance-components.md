@@ -118,6 +118,49 @@ chain_summary(res.chains)
 rhat(res.chains["G0[1][1,1]"]), ess_bulk(res.chains["G0[1][1,1]"])
 ```
 
+### Half-t variance priors
+
+`prior = :half_t` puts half-$t$ priors with `νt` degrees of freedom
+(default 1, half-Cauchy) and given scales on the standard deviations
+(Gelman, 2006): `Ae` for the residual and `Au` (one per single-component
+effect) in [`gibbs`](@ref), `Ae` and `Ag` for the common SNP variance of
+BayesC and Cπ in [`bayes_snp`](@ref). The random-effect variance is
+sampled through the parameter expansion $u = \alpha\xi$, which keeps the
+updates conjugate and does not stick near $\sigma^2_u = 0$; the residual
+variance through the auxiliary variable of Huang and Wand (2013).
+
+```julia
+res = gibbs(y, X, [a]; σ²e = 40.0, prior = :half_t, Ae = 20.0, Au = [10.0],
+            niter = 6_000, burnin = 1_000, nchains = 4)
+```
+
+When $\sigma^2_u \gg \sigma^2_e$, single-site sampling hardly moves the
+mean of a random effect against the intercept (check the ESS of the
+fixed effects with `keep`); `block_mean = true` adds an exact draw along
+that direction after each round. Even with it, chains mix slowly when
+$\sigma^2_u/\sigma^2_e$ exceeds about 100 ($h^2 > 0.99$): the
+autocorrelation of the variance draws then decays so slowly that a short
+run over-estimates the ESS. Run longer chains and compare their means.
+
+### Model comparison and predictive checks
+
+With `save_loglik = true` the samplers store the pointwise
+log-likelihood, from which [`psis_loo`](@ref) estimates the leave-one-out
+expected log predictive density by Pareto-smoothed importance sampling,
+with a Pareto $\hat k$ per record (above 0.7: unreliable), and
+[`waic`](@ref) gives WAIC (Vehtari et al., 2017). [`elpd_compare`](@ref)
+gives the difference between two models fitted to the same records and
+its standard error. `ppc` saves statistics of replicated data at each
+draw, and [`ppc_pvalues`](@ref) gives the posterior predictive p-values.
+
+```julia
+st = (; max = maximum, sd = std)
+m1 = gibbs(y, X, [a]; σ²e = 40.0, nchains = 4, save_loglik = true, ppc = st)
+m2 = gibbs(y, X, [a, pe]; σ²e = 40.0, nchains = 4, save_loglik = true)
+elpd_compare(psis_loo(m2.chains), psis_loo(m1.chains))
+ppc_pvalues(m1.chains, y, st)
+```
+
 ---
 
 ## Henderson's Method 3 (ANOVA)

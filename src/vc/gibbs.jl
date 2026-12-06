@@ -71,9 +71,91 @@ function _gibbs_result(rs, pnames)
         [sum(r[3][k] for r in rs) ./ ntot for k in eachindex(rs[1][3])],
         reduce(hcat, [reduce(hcat, r[4]) for r in rs]),
         ntot,
-        _chains([hcat(permutedims(reduce(hcat, r[4])), r[6]) for r in rs], pnames),
+        _chains([hcat(permutedims(reduce(hcat, r[4])), r[6]) for r in rs], pnames,
+            [r[7] for r in rs]),
     )
 end
+
+function _mean_lines(X, effects, blocks, ms, Kis, p)
+    Xd = Matrix{Float64}(X)
+    F = qr(Xd, ColumnNorm())
+    out = []
+    for (k, r) in enumerate(effects)
+        q = nlevels(r)
+        kq = Vector(Kis[k] * ones(q))
+        for j = 1:ms[k]
+            cols = blocks[k][((j-1)*q+1):(j*q)]
+            z1 = Vector(r.Z[:, ((j-1)*q+1):(j*q)] * ones(q))
+            β = F \ z1
+            push!(out, (k = k, j = j, cols = cols, db = -β, wd = z1 - Xd * β,
+                kq = kq, s1 = sum(kq)))
+        end
+    end
+    out
+end
+
+# Exact Gibbs draws of x + c·d along each line of `_mean_lines`: the
+# conditional of c is normal with precision d'W'Wd/σ²e + (G⁻¹)ⱼⱼ 1'K⁻¹1
+# and mean (d'W'e/σ²e − (G⁻¹)ⱼ· U'K⁻¹1)/precision; e is updated in place.
+# Lines touching a constrained equation (`zero`) are skipped.
+function _mean_moves!(rng, x, e, lines, G0, ve, blocks, ms, zero)
+    for L in lines
+        any(i -> i in zero, L.cols) && continue
+        any(i -> i in zero && L.db[i] != 0, eachindex(L.db)) && continue
+        Gi = inv(Symmetric(G0[L.k]))
+        q = length(L.cols)
+        U = reshape(view(x, blocks[L.k]), q, ms[L.k])
+        pu = U' * L.kq                                    # U'K⁻¹1
+        P = dot(L.wd, L.wd) / ve + Gi[L.j, L.j] * L.s1
+        μ = (dot(L.wd, e) / ve - dot(view(Gi, L.j, :), pu)) / P
+        c = μ + randn(rng) / sqrt(P)
+        view(x, L.cols) .+= c
+        x[1:length(L.db)] .+= c .* L.db
+        e .-= c .* L.wd
+    end
+    e
+end
+
+_check_prior(prior, νt) =
+    prior === :half_t ? (νt > 0 || throw(ArgumentError("νt must be positive")); true) :
+    prior === :scaled_inv_chisq ? false :
+    throw(ArgumentError("prior must be :scaled_inv_chisq or :half_t"))
+
+# σ²e under σe ~ half-t(νt, A), through σ² | a ~ IG(ν/2, ν/a), a ~ IG(1/2, 1/A²)
+# (Huang and Wand, 2013): a is redrawn from its conditional, then σ².
+function _half_t_residual(rng, ve, ee, n, νt, A)
+    a = (νt / ve + 1 / A^2) / rand(rng, Gamma((νt + 1) / 2))
+    return (νt / a + ee / 2) / rand(rng, Gamma((νt + n) / 2))
+end
+
+# Parameter-expanded update of a random effect u = αξ with α ~ N(0, A²) and
+# τ² ~ νt/χ²_νt, so that σ_u = |α|τ ~ half-t(νt, A) (Gelman, 2006): draw α
+# given ξ = u/α by regressing the partial residual e + h on h/α (h = Zu),
+# rescale u and e in place, then draw τ² given ξ. `quad` = u'K⁻¹u of the u
+# passed in (before rescaling), so ξ'K⁻¹ξ = quad/α², over `q` levels;
+# returns (α, τ²).
+function _px_scale!(rng, u, e, h, α, ve, A, νt, quad, q)
+    w = h ./ α
+    r = e .+ h
+    P = dot(w, w) / ve + 1 / A^2
+    αnew = dot(w, r) / ve / P + randn(rng) / sqrt(P)
+    c = αnew / α
+    u .*= c
+    e .= r .- c .* h
+    τ² = (νt + quad / α^2) / rand(rng, Chisq(νt + q))
+    return αnew, τ²
+end
+
+function _normal_loglik!(out, y, μ, v)
+    c = -0.5 * log(2π * v)
+    @inbounds for i in eachindex(y)
+        out[i] = c - 0.5 * (y[i] - μ[i])^2 / v
+    end
+    out
+end
+
+_ppc_stats(rrep, ppc, μ, v) =
+    isempty(ppc) ? Float64[] : (yr = μ .+ sqrt(v) .* randn(rrep, length(μ)); [Float64(f(yr)) for f in values(ppc)])
 
 # draw from an inverse Wishart / scaled inverse χ² with sum-of-squares matrix S
 function _riw(rng, df, S)
@@ -87,6 +169,8 @@ end
     gibbs(y, X, effects; σ²e, νe = -2, Se = 0.0, νu = nothing, Vu = nothing,
           zero = Int[], niter = 10_000, burnin = 1_000, thin = 1,
           estimate_variances = true, nchains = 1, keep = Int[],
+          prior = :scaled_inv_chisq, νt = 1, Ae = nothing, Au = nothing,
+          block_mean = false, save_loglik = false, ppc = (;),
           rng = Random.default_rng()) -> GibbsResult
 
 Gibbs sampler for variance components and breeding values of the
@@ -114,6 +198,40 @@ starting values times a log-uniform factor in ``[1/4, 4]``) when
 `estimate_variances` is `true`. Means and `samples` pool all chains; the
 location parameters with indices in `keep` (into `[b; u₁; u₂; …]`) are
 saved in `chains` too.
+
+`prior = :half_t` replaces the priors on the variances by half-``t``
+priors on the standard deviations, ``\\sigma_e \\sim t^+_{\\nu_t}(0, A_e)``
+and ``\\sigma_{u_k} \\sim t^+_{\\nu_t}(0, A_{u_k})`` (`νt = 1`: half-Cauchy;
+Gelman, 2006), for single-component effects only; the scales `Ae` and
+`Au` (one per effect) must be given. Each ``\\sigma_{u_k}`` is sampled
+with the parameter expansion ``u_k = \\alpha_k\\xi_k``, ``\\alpha_k \\sim
+N(0, A_{u_k}^2)``, ``\\xi_k \\sim N(0, \\tau_k^2 K_k)``,
+``\\tau^2_k \\sim \\nu_t/\\chi^2_{\\nu_t}`` (Gelman, 2006, §3.2; BDA3 §15.5),
+which keeps the updates conjugate and lets the chain leave the region
+near ``\\sigma^2_u = 0`` where the standard sampler sticks; ``\\sigma_e``
+uses the auxiliary-variable form of Huang and Wand (2013).
+
+Single-site sampling mixes slowly along the direction in which the
+fixed effects and the mean of a random effect trade off (adding ``c`` to
+every level of ``u_k`` and taking it from an intercept leaves ``Wx``
+unchanged), and very slowly when ``\\sigma^2_u \\gg \\sigma^2_e``: the
+chain then barely moves the random-effect mean, and the variance draws
+lose about one degree of freedom (``\\sigma^2_u`` is under-estimated by a
+factor near ``(q-1)/q``). `block_mean = true` adds, after each sweep and
+for each effect and component, an exact Gibbs draw of ``c`` along the
+direction ``(-\\beta, \\mathbf 1)``, with ``X\\beta`` the least-squares fit
+of ``Z_k\\mathbf 1``. It costs ``O(n + q)`` per effect and round, and
+changes the random stream, so seeded results differ from those without
+it. Keep the fixed effects in `keep` and check their ESS to see whether
+it is needed.
+
+`save_loglik = true` saves ``\\log p(y_i | \\theta^{(s)})`` of every record
+at every saved round in `chains.loglik` (``8n`` bytes per saved round and
+chain), for [`waic`](@ref) and [`psis_loo`](@ref). `ppc`, a `NamedTuple`
+of functions of a data vector, saves at every saved round each statistic
+of a replicate ``y^{\\mathrm{rep}} \\sim N(Wx, \\sigma^2_e I)`` as
+`ppc[name]`, for [`ppc_pvalues`](@ref). Neither changes the posterior
+draws.
 """
 function gibbs(
     y::AbstractVector,
@@ -131,6 +249,13 @@ function gibbs(
     estimate_variances::Bool = true,
     nchains::Integer = 1,
     keep::AbstractVector{<:Integer} = Int[],
+    prior::Symbol = :scaled_inv_chisq,
+    νt::Real = 1,
+    Ae = nothing,
+    Au = nothing,
+    block_mean::Bool = false,
+    save_loglik::Bool = false,
+    ppc::NamedTuple = (;),
     rng::AbstractRNG = Random.default_rng(),
 )
     n = length(y)
@@ -150,6 +275,18 @@ function gibbs(
     Kis = [r.Kinv isa SparseMatrixCSC ? r.Kinv : sparse(r.Kinv) for r in effects]
     all(i -> 1 <= i <= size(W, 2), keep) ||
         throw(ArgumentError("keep must hold indices into the $(size(W, 2)) location parameters"))
+    half = _check_prior(prior, νt)
+    if half
+        all(==(1), ms) ||
+            throw(ArgumentError("prior = :half_t is for single-component effects only"))
+        (Ae === nothing || Au === nothing || length(Au) != length(effects)) &&
+            throw(ArgumentError("prior = :half_t needs the scales Ae and Au (one per effect)"))
+        (Ae > 0 && all(>(0), Au)) || throw(ArgumentError("the half-t scales must be positive"))
+    end
+    nsv = max(niter - burnin, 0) ÷ thin
+    # block_mean: per (effect, component), the column ranges of the levels,
+    # the fixed-effect part -β of the direction, W·d, K⁻¹1 and 1'K⁻¹1
+    lines = block_mean ? _mean_lines(X, effects, blocks, ms, Kis, p) : nothing
     function chain_run(rng, chain)
         od(v) = estimate_variances ? _overdisperse(rng, v, chain) : v
         G0 = [od(1.0) .* copy(r.G0) for r in effects]
@@ -160,7 +297,11 @@ function gibbs(
         Rs = 0.0
         Gs = [zeros(m, m) for m in ms]
         samples = Vector{Float64}[]
-        D = zeros(0, length(keep))
+        D = zeros(0, length(keep) + length(ppc))
+        LL = zeros(nsv, save_loglik ? n : 0)
+        rrep = _reprng(rng)
+        α = ones(length(effects))                         # half-t: expansion
+        τ² = half ? [G[1, 1] for G in G0] : Float64[]
         for it = 1:niter
             pen = blockdiag(
                 spzeros(p, p),
@@ -168,7 +309,18 @@ function gibbs(
             )
             C = WW ./ ve + pen
             gibbs_sweep!(x, C, Wy ./ ve; skip = zero, rng = rng)
-            if estimate_variances
+            block_mean && _mean_moves!(rng, x, yv - W * x, lines, G0, ve, blocks, ms, zero)
+            if estimate_variances && half
+                e = yv - W * x
+                ve = _half_t_residual(rng, ve, dot(e, e), n, νt, Ae)
+                for (k, r) in enumerate(effects)
+                    uk = view(x, blocks[k])
+                    h = r.Z * uk
+                    α[k], τ²[k] = _px_scale!(rng, uk, e, h, α[k], ve, Au[k], νt,
+                        dot(uk, Kis[k] * uk), nlevels(r))
+                    G0[k] = fill(α[k]^2 * τ²[k], 1, 1)
+                end
+            elseif estimate_variances
                 e = yv - W * x
                 ve = (dot(e, e) + νe * Se) / rand(rng, Chisq(n + νe))
                 for (k, r) in enumerate(effects)
@@ -190,20 +342,27 @@ function gibbs(
                         reduce(vcat, [[G[i, j] for (i, j) in _vech(size(G, 1))] for G in G0])
                     ],
                 )
-                D = vcat(D, x[keep]')
+                if save_loglik || !isempty(ppc)
+                    μ = W * x
+                    save_loglik && _normal_loglik!(view(LL, nsave, :), yv, μ, ve)
+                    D = vcat(D, [x[keep]; _ppc_stats(rrep, ppc, μ, ve)]')
+                else
+                    D = vcat(D, x[keep]')
+                end
             end
         end
-        return (xs, fill(Rs, 1, 1), Gs, samples, nsave, D)
+        return (xs, fill(Rs, 1, 1), Gs, samples, nsave, D, LL)
     end
     rs = _run_chains(chain_run, rng, nchains)
-    pnames = ["R[1,1]"; reduce(vcat, [["G0[$k][$i,$j]" for (i, j) in _vech(ms[k])] for k in eachindex(effects)]); ["x[$i]" for i in keep]]
+    pnames = ["R[1,1]"; reduce(vcat, [["G0[$k][$i,$j]" for (i, j) in _vech(ms[k])] for k in eachindex(effects)]); ["x[$i]" for i in keep]; ["ppc[$s]" for s in keys(ppc)]]
     return _gibbs_result(rs, pnames)
 end
 
 """
     gibbs_mt(Y, X, Z, Kinv; R0, G0, νe = -(t+1), Ve = 0, νu = -(t+1), Vu = 0,
              niter = 10_000, burnin = 1_000, thin = 1, estimate_variances = true,
-             nchains = 1, keep = Int[], rng = Random.default_rng()) -> GibbsResult
+             nchains = 1, keep = Int[], save_loglik = false,
+             rng = Random.default_rng()) -> GibbsResult
 
 Block Gibbs sampler for a multi-trait animal model with equal design
 matrices (Jensen et al., 1994; Mrode Section 18.3):
@@ -220,6 +379,9 @@ V_u)`` (Eqns 18.25–18.26). The defaults are uniform priors;
 `estimate_variances = false` keeps `R0` and `G0` fixed. In the result,
 `x` holds `vec([B; U])` (levels in rows, traits in columns). `nchains` and
 `keep` (indices into `vec([B; U])`) are as in [`gibbs`](@ref).
+`save_loglik = true` saves, for each record with at least one observed
+trait (in record order), the log density of its observed traits,
+``\\log N(y_{i,o} | \\mu_{i,o}, R_{oo})``.
 """
 function gibbs_mt(
     Y::AbstractMatrix,
@@ -238,6 +400,7 @@ function gibbs_mt(
     estimate_variances::Bool = true,
     nchains::Integer = 1,
     keep::AbstractVector{<:Integer} = Int[],
+    save_loglik::Bool = false,
     rng::AbstractRNG = Random.default_rng(),
 )
     n, t = size(Y)
@@ -252,6 +415,8 @@ function gibbs_mt(
     Vu_ = Vu === nothing ? zeros(t, t) : Vu
     all(i -> 1 <= i <= (p + q) * t, keep) ||
         throw(ArgumentError("keep must hold indices into vec([B; U]) (1:$((p + q) * t))"))
+    nsv = max(niter - burnin, 0) ÷ thin
+    obsrec = [i for i = 1:n if !all(view(miss, i, :))]
     function chain_run(rng, chain)
         od(v) = estimate_variances ? _overdisperse(rng, v, chain) : v
         R, G = od(1.0) .* Matrix{Float64}(R0), od(1.0) .* Matrix{Float64}(G0)
@@ -264,6 +429,7 @@ function gibbs_mt(
         Rs, Gs = zeros(t, t), zeros(t, t)
         samples = Vector{Float64}[]
         D = zeros(0, length(keep))
+        LL = zeros(nsv, save_loglik ? length(obsrec) : 0)
         for it = 1:niter
             # data augmentation of missing records
             for i = 1:n
@@ -328,11 +494,27 @@ function gibbs_mt(
                     [[R[i, j] for (i, j) in _vech(t)]; [G[i, j] for (i, j) in _vech(t)]],
                 )
                 D = vcat(D, vec([B; U])[keep]')
+                save_loglik && _mt_loglik!(view(LL, nsave, :), E, miss, obsrec, R)
             end
         end
-        return (xs, Rs, [Gs], samples, nsave, D)
+        return (xs, Rs, [Gs], samples, nsave, D, LL)
     end
     rs = _run_chains(chain_run, rng, nchains)
     pnames = [["R[$i,$j]" for (i, j) in _vech(t)]; ["G0[1][$i,$j]" for (i, j) in _vech(t)]; ["x[$i]" for i in keep]]
     return _gibbs_result(rs, pnames)
+end
+
+# log N(e_io | 0, R_oo) of each record in `obsrec` (observed traits o).
+function _mt_loglik!(out, E, miss, obsrec, R)
+    cache = Dict{BitVector,Tuple{Vector{Int},Cholesky{Float64,Matrix{Float64}}}}()
+    for (t, i) in enumerate(obsrec)
+        pat = BitVector(view(miss, i, :))
+        o, F = get!(cache, pat) do
+            o = findall(.!pat)
+            (o, cholesky(Symmetric(R[o, o])))
+        end
+        z = F.L \ E[i, o]
+        out[t] = -0.5 * (length(o) * log(2π) + logdet(F) + dot(z, z))
+    end
+    out
 end

@@ -25,7 +25,9 @@ end
 """
     bayes_snp(y, X, Z; method = :A, ν = 4.012, S = nothing, σ²g = nothing,
               σ²e = nothing, π = 0.3, g0 = 0.0, niter = 10_000, burnin = 3_000,
-              nmh = 20, nchains = 1, keep = Int[], rng = Random.default_rng()) -> BayesResult
+              nmh = 20, nchains = 1, keep = Int[], prior = :scaled_inv_chisq,
+              νt = 1, Ae = nothing, Ag = nothing, save_loglik = false, ppc = (;),
+              rng = Random.default_rng()) -> BayesResult
 
 Gibbs samplers with residual updating (Legarra and Misztal, 2008) for
 the SNP model ``y = Xb + Zg + e`` (Meuwissen et al., 2001; Habier et
@@ -59,6 +61,15 @@ from `rng`, and chains after the first start from overdispersed variances
 ``[1/4, 4]``). Posterior means pool all chains; the draws of the scalar
 parameters and of the SNP effects listed in `keep` are in `chains`, for
 [`chain_summary`](@ref).
+
+`prior = :half_t` (BayesC and Cπ only) puts half-``t`` priors on
+``\\sigma_e`` and on the common ``\\sigma_g``, with `νt` degrees of freedom
+(1: half-Cauchy) and the scales `Ae` and `Ag`, which must be given;
+``\\sigma_g`` is sampled by the parameter expansion ``g = \\alpha\\xi`` and
+``\\sigma_e`` by the auxiliary variable of Huang and Wand (2013), as in
+[`gibbs`](@ref). `ν` and `S` are then not used. `save_loglik` and `ppc`
+(replicates ``y^{\\mathrm{rep}} \\sim N(Xb + Zg, \\sigma^2_e I)``) are as in
+[`gibbs`](@ref).
 """
 function bayes_snp(
     y::AbstractVector,
@@ -76,6 +87,12 @@ function bayes_snp(
     nmh::Integer = 20,
     nchains::Integer = 1,
     keep::AbstractVector{<:Integer} = Int[],
+    prior::Symbol = :scaled_inv_chisq,
+    νt::Real = 1,
+    Ae = nothing,
+    Ag = nothing,
+    save_loglik::Bool = false,
+    ppc::NamedTuple = (;),
     rng::AbstractRNG = Random.default_rng(),
 )
     method in (:A, :B, :C, :Cpi) ||
@@ -89,6 +106,15 @@ function bayes_snp(
     Sg = S === nothing ? σ²g0 * (ν - 2) / ν : Float64(S)
     all(i -> 1 <= i <= m, keep) || throw(ArgumentError("keep must hold SNP indices in 1:$m"))
     niter > burnin || throw(ArgumentError("niter must exceed burnin"))
+    half = _check_prior(prior, νt)
+    if half
+        method in (:C, :Cpi) ||
+            throw(ArgumentError("prior = :half_t is for methods :C and :Cpi"))
+        (Ae === nothing || Ag === nothing) &&
+            throw(ArgumentError("prior = :half_t needs the scales Ae and Ag"))
+        (Ae > 0 && Ag > 0) || throw(ArgumentError("the half-t scales must be positive"))
+    end
+    yv = Vector{Float64}(y)
     function chain_run(rng, chain)
         b = Xd \ y
         g = fill(Float64(g0), m)
@@ -102,10 +128,15 @@ function bayes_snp(
         sb, sg, svg, sinc = zeros(nf), zeros(m), zeros(m), zeros(m)
         sve = sπ = 0.0
         ns = 0
-        D = zeros(max(niter - burnin, 0), nf + 4 + length(keep))
+        D = zeros(max(niter - burnin, 0), nf + 4 + length(keep) + length(ppc))
+        LL = zeros(max(niter - burnin, 0), save_loglik ? n : 0)
+        rrep = _reprng(rng)
+        α, τ² = 1.0, vg[1]                                    # half-t: expansion
+        yb, h = zeros(n), zeros(n)
         χe = Chisq(n - 2)
         for it = 1:niter
-            ve = dot(e, e) / rand(rng, χe)                    # Eqn 11.21
+            ve = half ? _half_t_residual(rng, ve, dot(e, e), n, νt, Ae) :
+                 dot(e, e) / rand(rng, χe)                    # Eqn 11.21
             for j = 1:nf                                      # Eqn 11.20
                 xj = view(Xd, :, j)
                 rhs = dot(xj, e) + xx[j] * b[j]
@@ -159,7 +190,14 @@ function bayes_snp(
                 δ[i] = fit
                 k += fit
             end
-            if method in (:C, :Cpi)                             # Eqn 11.28
+            if half
+                mul!(yb, Xd, b)
+                yb .= yv .- yb
+                h .= yb .- e                                    # Zg
+                α, τ² = _px_scale!(rng, g, e, h, α, ve, Ag, νt, dot(g, g), k)
+                fill!(vg, α^2 * τ²)
+                method == :Cpi && (πc = rand(rng, Beta(m - k + 1, k + 1)))
+            elseif method in (:C, :Cpi)                         # Eqn 11.28
                 fill!(vg, (Sg + dot(g, g)) / rand(rng, Chisq(ν + k)))
                 method == :Cpi && (πc = rand(rng, Beta(m - k + 1, k + 1)))
             end
@@ -179,13 +217,18 @@ function bayes_snp(
                 for (t, i) in enumerate(keep)
                     D[ns, nf+4+t] = g[i]
                 end
+                if save_loglik || !isempty(ppc)
+                    μ = yv .- e
+                    save_loglik && _normal_loglik!(view(LL, ns, :), yv, μ, ve)
+                    D[ns, (nf+5+length(keep)):end] .= _ppc_stats(rrep, ppc, μ, ve)
+                end
             end
         end
-        return (sb, sg, svg, sve, sπ, sinc, ns, D)
+        return (sb, sg, svg, sve, sπ, sinc, ns, D, LL)
     end
     rs = _run_chains(chain_run, rng, nchains)
     ntot = sum(r[7] for r in rs)
-    pnames = [["b[$j]" for j = 1:nf]; "σ²e"; "σ²g"; "π"; "nfit"; ["g[$i]" for i in keep]]
+    pnames = [["b[$j]" for j = 1:nf]; "σ²e"; "σ²g"; "π"; "nfit"; ["g[$i]" for i in keep]; ["ppc[$s]" for s in keys(ppc)]]
     BayesResult(
         sum(r[1] for r in rs) ./ ntot,
         sum(r[2] for r in rs) ./ ntot,
@@ -194,6 +237,6 @@ function bayes_snp(
         sum(r[5] for r in rs) / ntot,
         sum(r[6] for r in rs) ./ ntot,
         ntot,
-        _chains([r[8] for r in rs], pnames),
+        _chains([r[8] for r in rs], pnames, [r[9] for r in rs]),
     )
 end

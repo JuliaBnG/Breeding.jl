@@ -73,6 +73,11 @@ ess_bulk
 ess_tail
 mcse_mean
 mcse_quantile
+ELPDResult
+waic
+psis_loo
+elpd_compare
+ppc_pvalues
 henderson3
 sire_contrasts
 fit_mean_squares
