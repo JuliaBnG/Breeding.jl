@@ -32,7 +32,13 @@ come directly from the rest of the package (e.g. [`solutions`](@ref),
 where $\mathbf{Q}$ holds male and female indicators. With a target
 inbreeding $k_t = k_{t-1} + \Delta F (1 - k_{t-1})$, $K = 2k_t$. The
 Lagrangian solution is iterated, dropping candidates with negative
-contributions, until all remaining contributions are positive. The result is an
+contributions, until all remaining contributions are positive; dropped
+candidates whose Karush–Kuhn–Tucker condition fails (a small contribution
+from them would raise the gain at the same coancestry) are then
+re-admitted and the iteration repeated, so the result is the optimum of
+the quadratic programme. When the free set becomes too small to reach
+$K$, the exact problem is solved with [`rocs`](@ref) ($\kappa = 0$, the
+coancestry penalty bisected to meet $K$). The result is an
 [`OCSContributions`](@ref): a read-only vector of the contributions that
 also records whether the constraint was met ([`feasible`](@ref)) and the
 coancestry reached, $\mathbf{c}'\mathbf{A}\mathbf{c}$ (`c.cAc`). If $K$
@@ -48,16 +54,20 @@ feasible(c), c.cAc                                  # was K met, and c'Ac
 2 .* c                                              # a Vector{Float64}
 ```
 
-Candidates with negative contributions are dropped and not re-admitted,
-so neither the constrained solution nor the minimum-coancestry fallback
-is guaranteed to be the optimum of the quadratic programme. For a
-solution of the full problem with bounds, use [`rocs`](@ref).
+Before 0.6.0, dropped candidates were never re-admitted. On random
+pedigree problems with few sires, that result fell short of the optimum in
+10% to 22% of cases (more often for $K$ near its minimum), by up to 28% of
+the merit $\mathbf{c}'\mathbf{u}$,
+with fewer parents. Results of
+breeding programmes simulated with earlier versions therefore change. For
+bounds on individual contributions, use [`rocs`](@ref).
 
 [`OC_fixsex2`](@ref) solves the male side when the female contributions
 are fixed (e.g. already-selected dams), with `A` ordered males first,
 then the fixed females. It returns an `OCSContributions` too; when $K$
 cannot be met, the male contributions of minimum coancestry given the
-females.
+females. Its male contributions are found in the same way as in
+`TM1997`, so they are the optimum given the females.
 
 ---
 
