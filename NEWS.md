@@ -1,5 +1,32 @@
 # Breeding.jl release notes
 
+## v0.7.0 (2026-12-06)
+
+### New
+
+- Several chains for `bayes_snp`, `gibbs` and `gibbs_mt`: `nchains`
+  (default 1) chains on separate threads, each with its own `Xoshiro`
+  stream seeded from `rng`, chains after the first from overdispersed
+  starting variances. `keep` selects location parameters (SNP effects,
+  or indices into the location vector) whose draws are saved.
+- `SamplerChains` holds the post-burn-in draws (`ndraws × nchains ×
+  nparams`, named); `chain_summary` tabulates posterior mean, sd and
+  quantiles, MCSE, bulk and tail ESS and R̂ with a flag.
+- Diagnostics of Vehtari et al. (2021), as in Stan: `rhat`
+  (rank-normalized split-R̂, bulk and folded), `ess_bulk`, `ess_tail`,
+  `mcse_mean`, `mcse_quantile`. They reproduce MCMCDiagnosticTools.jl to
+  rounding, except that, like Stan, the autocorrelation sum is not cut at
+  a maximum lag. No new dependency.
+
+### Breaking changes
+
+- `BayesResult` and `GibbsResult` have a new last field, `chains`; code
+  that calls their constructors positionally must add it.
+- `bayes_snp` throws an `ArgumentError` when `niter ≤ burnin` (it returned
+  `NaN` means before).
+- Seeded results with one chain are unchanged (bit-for-bit, checked
+  against 0.6.0 for the four `bayes_snp` methods, `gibbs` and `gibbs_mt`).
+
 ## v0.6.0 (2026-12-06)
 
 ### Fixed

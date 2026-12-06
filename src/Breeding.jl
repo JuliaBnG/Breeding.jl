@@ -49,6 +49,7 @@ using Random
 using SparseArrays
 using SelectedInversion: SelectedInversion, SupernodalMatrix, selinv, selinv_extract!, selinv_extract_setup
 
+include("mcmc/diagnostics.jl")
 include("prediction/predict.jl")
 include("vc/vc.jl")
 include("ocs/ocs.jl")
@@ -68,6 +69,7 @@ export bayes_snp, BayesResult
 export threshold_model, ThresholdResult, category_probabilities
 export joint_binary_quantitative, JointBinaryResult
 export mendelian_precision, ebv_partition, ebv_partition_mt, ram_design, ram_backsolve
+export SamplerChains, chain_summary, rhat, ess_bulk, ess_tail, mcse_mean, mcse_quantile
 export TM1997, OC_fixsex2, OCSContributions, feasible, rocs, robust_ocs, ROCSResult
 
 end # module Breeding
