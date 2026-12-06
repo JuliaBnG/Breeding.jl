@@ -1,6 +1,11 @@
 """
     mtpblup(ped, trts, giv, G; kw...)
 
+!!! warning "Deprecated"
+    `mtpblup` is deprecated since 0.6.0 and will be removed in 1.0. Use
+    [`animal_model`](@ref) (records table, pedigree with any labels,
+    fixed effects and covariates per trait, `blup` tables, `reml`).
+
 Perform multi-trait PBLUP to estimate breeding values for traits
 `trts` in pedigree `ped` using the inverse relationship matrix `giv`
 and genetic (co)variance matrix `G`. Estimated breeding values (EBV)
@@ -46,6 +51,10 @@ effects are omitted.
   ``\\mathbf{W'R^{-1}W} + \\mathbf{G}^{-1} \\otimes \\mathbf{A}^{-1}``.
 """
 function mtpblup(ped, trts, giv, G; kw...)
+    Base.depwarn(
+        "`mtpblup` is deprecated and will be removed in Breeding 1.0; use `animal_model`.",
+        :mtpblup,
+    )
     Tt = length(trts)  # total number of traits
     fts = [_trait_columns(t).phenotype for t in trts]
     ebv = [_trait_columns(t).ebv for t in trts]

@@ -1,5 +1,35 @@
 # Breeding.jl release notes
 
+## v0.6.0 (2026-12-06)
+
+### Fixed
+
+- `TM1997` now returns the optimum of its quadratic programme. Candidates
+  dropped for a negative contribution are re-admitted when their
+  Karush–Kuhn–Tucker condition fails, and when the free set becomes too
+  small to reach `K` the exact problem is solved with `rocs` (κ = 0, the
+  coancestry penalty bisected to meet `K`) and polished with the closed
+  form. The minimum-coancestry fallback re-admits in the same way.
+  Earlier versions never re-admitted. On random pedigree problems with
+  few sires that fell short of the exact optimum in 10% to 22% of cases
+  (more often for `K` near its minimum), by up to 28% of `c'u`. On the rumigen S1 runs it cost
+  0.00–1.13% of ΔG per generation, with 0.4–7.0 fewer sires.
+- `OC_fixsex2` is fixed the same way, with the exact fallback solved by
+  `rocs` over the males and the fixed females (`lb = ub`). The old
+  version fell short of the optimum, or reported `K` unreachable when it
+  was not, in 22 of 240 random problems, by up to 54% of the merit.
+
+### Deprecated
+
+- `mtpblup` (deprecation warning with `--depwarn=yes`, removal in 1.0).
+  Use `animal_model`.
+
+### Breaking changes
+
+- Results of `TM1997` and `OC_fixsex2` change wherever the old result was not optimal, so
+  seeded breeding-programme simulations that use it give different
+  results.
+
 ## v0.5.1 (2026-11-29)
 
 ### New
