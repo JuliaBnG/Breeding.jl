@@ -53,25 +53,9 @@ function _unpack!(buf::Vector{Float64}, P::PackedGenotypes, i::Int)
     return buf
 end
 
-# Dosages at locus i of a phased BnGStructs.Genotype (alleles 2i − 1, 2i).
-function _unpack!(buf::Vector{Float64}, G::BnGStructs.Genotype, i::Int)
-    ch = G.gt.chunks
-    nw = size(G.gt, 1) >> 6
-    a, b = (2i - 2) * nw, (2i - 1) * nw
-    n = G.nid
-    @inbounds for w = 1:nw
-        x, y = ch[a+w], ch[b+w]
-        o = 64(w - 1)
-        for t = 0:min(63, n - o - 1)
-            buf[o+t+1] = Float64(((x >> t) & 1) + ((y >> t) & 1))
-        end
-    end
-    return buf
-end
-
-_nsnp(G::BnGStructs.Genotype) = size(G, 2) ÷ 2
+# Methods for a phased `BnGStructs.Genotype` (`_unpack!`, `_nsnp`, `_nind`,
+# `_snpsource`) are in the extension `BreedingBnGStructsExt`.
 _nsnp(Z::AbstractMatrix) = size(Z, 2)
-_nind(G::BnGStructs.Genotype) = G.nid
 _nind(Z::AbstractMatrix) = size(Z, 1)
 
 # Column access for bayes_snp: a view of a dense matrix (unchanged code
@@ -79,7 +63,7 @@ _nind(Z::AbstractMatrix) = size(Z, 1)
 _snpcol(Z::Matrix{Float64}, i, buf) = view(Z, :, i)
 _snpcol(Z, i, buf) = _unpack!(buf, Z, i)
 
-_snpsource(Z::Union{PackedGenotypes,BnGStructs.Genotype}) = Z
+_snpsource(Z::PackedGenotypes) = Z
 _snpsource(Z::AbstractMatrix) = Matrix{Float64}(Z)
 
 # Column sums and sums of squares; integers, so exact in any order.

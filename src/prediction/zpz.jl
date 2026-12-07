@@ -151,9 +151,5 @@ function zpz_hap!(ZZ::AbstractMatrix, H::AbstractMatrix{<:Integer}; kw...)
     zpz_hap!(ZZ, BitMatrix(H .== 1); kw...)
 end
 
-# `h.gt` pads loci (rows) to a multiple of 64; drop the padding so `ZZ` is
-# `nlc × nlc`. `Genotype` pads individuals with zero bits, which add nothing.
-zpz_hap!(ZZ::AbstractMatrix, h::Haplotype; kw...) =
-    zpz_hap!(ZZ, view(h.gt, 1:h.nlc, :); loci = :rows, kw...)
-zpz_hap!(ZZ::AbstractMatrix, g::Genotype; kw...) =
-    zpz_hap!(ZZ, g.gt; loci = :cols, kw...)
+# Methods for `BnGStructs.Haplotype` and `BnGStructs.Genotype` are in the
+# extension `BreedingBnGStructsExt`.
