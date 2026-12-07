@@ -105,7 +105,13 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
     \\tau\\mathbf{G}^{*-1} - \\omega\\mathbf{A}_{22}^{-1})``,
     ``\\mathbf{G}^* = (1-\\delta)\\mathbf{G} + \\delta\\mathbf{A}_{22}``. With
     `gt` and `core`, `RelationshipMatrices.hinv_apy` computes the APY
-    inverse without any ``n_2 \\times n_2`` matrix.
+    inverse without any ``n_2 \\times n_2`` matrix;
+  - optionally `operator = true` (with `gt`, `p` and `core`): ``\\mathbf{H}^{-1}``
+    is kept matrix-free, as `RelationshipMatrices.hinv_apy_operator`
+    (option `diag`, `:approx` or `:exact`), without the
+    ``n_c^2 + 2n_cn_n`` nonzeros of the APY block. [`mme`](@ref) then
+    returns an [`MMEOperator`](@ref) and [`blup`](@ref) solves it by PCG;
+    `blup(m; pev = true)` and [`reml`](@ref) need the explicit matrix.
 - `R0`: residual (co)variance matrix among traits (a number for one
   trait).
 
@@ -288,7 +294,8 @@ end
 # H⁻¹ over the animals of the renumbered pedigree
 function _hinv(pedmap, g)
     g isa NamedTuple || throw(ArgumentError("genomic must be a NamedTuple"))
-    known = (:ids, :G, :gt, :p, :method, :maf, :loci, :delta, :tau, :omega, :tune, :core)
+    known = (:ids, :G, :gt, :p, :method, :maf, :loci, :delta, :tau, :omega, :tune, :core,
+             :operator, :diag)
     for k in keys(g)
         k in known || throw(ArgumentError("unknown field $k of genomic; use $(join(known, ", "))"))
     end
@@ -315,7 +322,13 @@ function _hinv(pedmap, g)
         end
         allunique(core) || throw(ArgumentError("a core animal is listed twice"))
     end
+    op = haskey(g, :operator) && g.operator
+    op && !(hasgt && core !== nothing) &&
+        throw(ArgumentError("operator = true needs gt, p and core (the matrix-free H⁻¹ is the APY one)"))
+    haskey(g, :diag) && !op && throw(ArgumentError("diag applies only with operator = true"))
     ped = (sire = pedmap.sire, dam = pedmap.dam)
+    op && return hinv_apy_operator(ped, g.gt, g.p, pos, core; gkw..., hkw...,
+                                   (haskey(g, :diag) ? (; diag = g.diag) : (;))...)
     H = if hasG
         hinv(ped, g.G, pos; core = core, hkw...)
     elseif core === nothing
@@ -416,6 +429,8 @@ Solve the mixed-model equations of `m` at its covariances (keywords go to
 - `solutions`: the solution vector of [`mme`](@ref)`(m)`.
 """
 function blup(m::AnimalModel; pev::Bool = false, kw...)
+    pev && any(_isop, m.effects) && throw(ArgumentError(
+        "pev = true needs every Kinv as a matrix; build the model without operator = true"))
     M = mme(m)
     x = solve_mme(M; kw...)
     b, us = solutions(M, x)
