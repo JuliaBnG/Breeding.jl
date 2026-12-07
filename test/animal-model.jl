@@ -228,3 +228,145 @@
         @test_throws ArgumentError animal_model(DataFrame(id = [4], wwg = [missing]); kw...)
     end
 end
+
+@testset "animal_model: unknown parent groups" begin
+    # Example 4.4 (Mrode 2014): unknown sires in group G1, unknown dams in G2;
+    # every unknown parent grouped, so G1 is set to zero (confounded with the mean)
+    ped44 = DataFrame(id = string.(1:8), sire = ["G1", "G1", "G1", "1", "3", "1", "4", "3"],
+                      dam = ["G2", "G2", "G2", "G2", "2", "2", "5", "6"])
+    d44 = DataFrame(id = string.(4:8), sex = ["M", "F", "F", "M", "M"], wwg = [4.5, 2.9, 3.9, 3.5, 5.0])
+    m44 = animal_model(d44; traits = :wwg, fixed = [:sex], random = [:id => (:A, 20.0)], ped = ped44,
+                       groups = ["G1", "G2"], R0 = 40.0)
+    e44 = blup(m44)
+    @test m44.ngroups == [1] && m44.grouplevels == [["G1", "G2"]]
+    @test e44.random[1].level == string.(1:8)
+    @test e44.random[1].id_wwg ≈ [-0.7671, -0.9231, -0.9630, -1.2679, -1.0991, -0.7278, -1.3384, -0.7679] atol = 1e-4
+    @test e44.groups[1].level == ["G1", "G2"]
+    @test e44.groups[1].id_wwg ≈ [0.0, -1.7688] atol = 1e-4
+    est = Dict(r.level => r.estimate for r in eachrow(e44.fixed) if r.term == :sex)
+    mean44 = only(e44.fixed.estimate[e44.fixed.term .== :mean])
+    @test mean44 ≈ 4.3134 atol = 1e-4                    # F, Mrode's b̂
+    @test mean44 + est["M"] ≈ 5.4581 atol = 1e-4         # M
+
+    # Simulated: 3 groups, some unknown parents ungrouped, so no group is confounded
+    rng = Xoshiro(2026)
+    N, nf = 80, 16
+    lab = ["a$i" for i = 1:N]
+    gl = ["G1", "G2", "G3"]
+    sire = Vector{String}(undef, N)
+    dam = similar(sire)
+    for i = 1:nf
+        sire[i] = rand(rng, ["G1", "G2", ""])
+        dam[i] = rand(rng, ["G2", "G3", ""])
+    end
+    for i = nf+1:N
+        sire[i] = lab[rand(rng, 1:i-1)]
+        dam[i] = rand(rng) < 0.1 ? "G3" : lab[rand(rng, 1:i-1)]
+    end
+    ped = DataFrame(id = lab, sire = sire, dam = dam)
+    ped0 = DataFrame(id = lab, sire = [s in gl ? "" : s for s in sire], dam = [d in gl ? "" : d for d in dam])
+    recs = nf+1:N
+    dat = DataFrame(id = lab[recs], herd = rand(rng, ["h1", "h2", "h3"], length(recs)),
+                    y1 = randn(rng, length(recs)), y2 = randn(rng, length(recs)),
+                    dam = [d in gl ? missing : d for d in dam[recs]])
+    dat.y2[1:7] .= NaN
+
+    # the explicit model y = Xb + Σ_c Z_c Q g_c + Σ_c Z_c a_c + e, from the model without groups
+    function explicit(m0, ncomp)
+        idx = Dict(l => j for (j, l) in enumerate(m0.levels[1]))
+        code(p) = p == "" ? 0 : p in gl ? -findfirst(==(p), gl) : idx[p]
+        pr = Dict(r.id => r for r in eachrow(ped))
+        gs = [code(pr[l].sire) for l in m0.levels[1]]
+        gd = [code(pr[l].dam) for l in m0.levels[1]]
+        Q = group_contributions((sire = gs, dam = gd))
+        q = length(m0.levels[1])
+        Z = m0.effects[1].Z
+        W = hcat([Z[:, (c-1)*q+1:c*q] * Q[:, g] for g = 1:3 for c = 1:ncomp]...)
+        X1 = hcat(m0.X, sparse(W))
+        M = m0.residual isa Homogeneous ? mme(m0.y, X1, m0.effects; σ²e = m0.residual.σ²) :
+            mme(m0.y, X1, m0.effects; Rinv = Breeding._rinv(m0.residual))
+        b, us = solutions(M, solve_mme(M))
+        p = size(m0.X, 2)
+        ĝ = reshape(b[p+1:end], ncomp, 3)'              # groups × components
+        (u = us[1] .+ Q * ĝ, g = ĝ, levels = m0.levels[1])
+    end
+
+    @testset "one trait: QP equals the explicit model" begin
+        kw = (; traits = :y1, fixed = [:herd], random = [:id => (:A, 0.5)], R0 = 1.0)
+        m = animal_model(dat; kw..., ped = ped, groups = gl)
+        @test m.ngroups == [3]
+        e = blup(m)
+        x = explicit(animal_model(dat; kw..., ped = ped0), 1)
+        @test e.random[1].level == x.levels
+        @test e.random[1].id_y1 ≈ x.u[:, 1] atol = 1e-9
+        @test e.groups[1].id_y1 ≈ x.g[:, 1] atol = 1e-9
+        # the animal block of the QP A⁻¹ is A⁻¹ with groups as unknown parents
+        m0 = animal_model(dat; kw..., ped = ped0)
+        @test Matrix(m.effects[1].Kinv[1:N, 1:N]) ≈ Matrix(m0.effects[1].Kinv) atol = 1e-12
+        # random groups approach fixed groups as γ → ∞
+        er = blup(animal_model(dat; kw..., ped = ped, groups = gl, group_variance = 1e8))
+        @test er.random[1].id_y1 ≈ e.random[1].id_y1 atol = 1e-5
+        @test er.groups[1].id_y1 ≈ e.groups[1].id_y1 atol = 1e-5
+        # and shrink towards 0 when γ is small
+        es = blup(animal_model(dat; kw..., ped = ped, groups = gl, group_variance = 1e-6))
+        @test maximum(abs, es.groups[1].id_y1) < 1e-4
+        # groups as phantom parents in iteration on data (herds without a mean, full rank)
+        idx = Dict(l => j for (j, l) in enumerate(m.levels[1]))
+        pr = Dict(r.id => r for r in eachrow(ped))
+        ph(p) = p == "" ? 0 : p in gl ? N + findfirst(==(p), gl) : idx[p]
+        an(p) = p == "" || p in gl ? 0 : idx[p]
+        lv = m.levels[1][1:N]
+        F = nrm_diag((sire = [an(pr[l].sire) for l in lv], dam = [an(pr[l].dam) for l in lv])) .- 1
+        hl = Dict(h => j for (j, h) in enumerate(["h1", "h2", "h3"]))
+        iod = AnimalModelIOD(dat.y1, [[hl[h] for h in dat.herd]], [idx[l] for l in dat.id],
+                             [ph(pr[l].sire) for l in lv], [ph(pr[l].dam) for l in lv], 2.0; F = F)
+        # the QP solution (herd effects = mean + herd contrast) solves the IOD equations
+        μ = only(e.fixed.estimate[e.fixed.term .== :mean])
+        hb = [μ + only(e.fixed.estimate[(e.fixed.term .== :herd) .& isequal.(e.fixed.level, h)])
+              for h in ["h1", "h2", "h3"]]
+        xq = vcat(hb, e.random[1].id_y1, e.groups[1].id_y1)
+        v = similar(xq)
+        iod(v, xq)
+        @test norm(v - rhs(iod)) < 1e-10 * norm(rhs(iod))
+        # and Gauss–Seidel on the data reaches it, slowly along the herd–group direction
+        xi, _, _ = gauss_seidel(iod; tol = 1e-14, maxiter = 200_000)
+        @test xi ≈ xq atol = 1e-4
+    end
+
+    @testset "two traits, direct and maternal" begin
+        G0 = [1.0 0.3 -0.2 0.0; 0.3 0.8 0.0 -0.1; -0.2 0.0 0.5 0.1; 0.0 -0.1 0.1 0.4]
+        kw = (; traits = [:y1, :y2], fixed = [:herd], random = [(:id, :dam) => (:A, G0)],
+              R0 = [1.0 0.2; 0.2 1.5])
+        m = animal_model(dat; kw..., ped = ped, groups = gl)
+        @test m.ngroups == [3]
+        e = blup(m)
+        x = explicit(animal_model(dat; kw..., ped = ped0), 4)
+        @test e.random[1].level == x.levels
+        for (j, c) in enumerate(["id_y1", "id_y2", "dam_y1", "dam_y2"])
+            @test e.random[1][!, c] ≈ x.u[:, j] atol = 1e-8
+            @test e.groups[1][!, c] ≈ x.g[:, j] atol = 1e-8
+        end
+    end
+
+    @testset "without groups, unchanged" begin
+        e = blup(animal_model(dat; traits = :y1, random = [:id => (:A, 0.5)], ped = ped0, R0 = 1.0))
+        @test length(e.groups) == 1 && nrow(e.groups[1]) == 0
+    end
+
+    @testset "errors" begin
+        kw = (; traits = :y1, random = [:id => (:A, 0.5)], ped = ped, R0 = 1.0)
+        m = animal_model(dat; kw..., groups = gl)
+        @test_throws ArgumentError reml(m)
+        @test_throws ArgumentError blup(m; pev = true)
+        @test_throws ArgumentError animal_model(dat; kw..., groups = String[])
+        @test_throws ArgumentError animal_model(dat; kw..., groups = ["G1", "G1"])
+        @test_throws ArgumentError animal_model(dat; kw..., groups = ["G1", "G2", "G3", "a1"])  # an animal
+        @test_throws ArgumentError animal_model(dat; kw..., group_variance = 1.0)              # no groups
+        @test_throws ArgumentError animal_model(dat; kw..., groups = gl, group_variance = 0)
+        @test_throws ArgumentError animal_model(dat; kw..., groups = gl, random = [:id => 0.5])
+        # a group with no descendants: not estimable as fixed, fine as random
+        @test_throws ArgumentError animal_model(dat; kw..., groups = vcat(gl, "G4"))
+        e4 = blup(animal_model(dat; kw..., groups = vcat(gl, "G4"), group_variance = 1.0))
+        @test e4.groups[1].level == vcat(gl, "G4") && e4.groups[1].id_y1[4] == 0.0
+    end
+end

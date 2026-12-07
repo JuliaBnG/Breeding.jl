@@ -1,5 +1,37 @@
 # Breeding.jl release notes
 
+## v0.7.7 (unreleased)
+
+### New
+
+- `animal_model(…; groups)`: unknown parent groups (Quaas and Pollak
+  1981; Westell et al. 1988).
+  - A sire or dam whose label is in `groups` is that group.
+  - Every term with `K = :A` uses the QP-transformed A⁻¹ of
+    `RelationshipMatrices.ainv_upg`, so its animal solutions are total
+    breeding values Qĝ + â*. This covers direct and maternal effects and
+    several traits.
+  - The groups are fixed effects. A group without records among its
+    descendants is an error. Groups confounded with the fixed effects
+    and the later groups are set to zero as reference levels; when every
+    unknown parent is grouped, that is the first group (Mrode's Example
+    4.4).
+  - `group_variance = γ` makes them random, var(g) = γ G0.
+  - Not with `K = :H` (use metafounders), `reml` or `pev = true`; each
+    throws an `ArgumentError`.
+- `blup(m)` returns `groups` as a last field: per random effect, a table
+  of the group solutions (0 for reference groups).
+- Validated on Mrode's Example 4.4 (to the published decimals). On
+  simulated data with one trait, and with two traits and direct and
+  maternal effects, the solutions equal those of the explicit model
+  y = Xb + ZQg + Za + e to 1e-8. They also satisfy the equations of
+  `AnimalModelIOD` with groups as phantom parents, and random groups
+  approach fixed groups as γ → ∞.
+
+### Breaking changes
+
+None. `AnimalModel` gains the fields `ngroups` and `grouplevels`.
+
 ## v0.7.6 (unreleased)
 
 ### Changed
