@@ -91,8 +91,6 @@ function mtpblup(ped, trts, giv, G; kw...)
     end
 end
 
-# The record-column convention is defined by `BnGStructs.trait_columns`
-# (BnGStructs ≥ 0.3); the literal fallback keeps BnGStructs 0.2 working.
-_trait_columns(t) =
-    isdefined(BnGStructs, :trait_columns) ? BnGStructs.trait_columns(t.name) :
-    (tbv = "tbv_" * t.name, phenotype = "ft_" * t.name, ebv = "ebv_" * t.name)
+# The record-column convention of `BnGStructs.trait_columns` (BnGStructs
+# ≥ 0.3), written out so that Breeding does not need BnGStructs loaded.
+_trait_columns(t) = (tbv = "tbv_" * t.name, phenotype = "ft_" * t.name, ebv = "ebv_" * t.name)

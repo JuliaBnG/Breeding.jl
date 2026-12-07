@@ -39,7 +39,6 @@ pedigree and marker data.
 """
 module Breeding
 
-using BnGStructs
 using RelationshipMatrices
 using DataFrames
 using Distributions

@@ -1,5 +1,21 @@
 # Breeding.jl release notes
 
+## v0.7.6 (unreleased)
+
+### Changed
+
+- BnGStructs is a weak dependency. The methods for its types
+  (`zpz_hap!` on a `Haplotype` or `Genotype`, `bayes_snp` on a phased
+  `Genotype`) are in the package extension `BreedingBnGStructsExt`,
+  loaded when BnGStructs is. `using Breeding` no longer loads
+  BnGStructs; code that passes BnGStructs types has it loaded already,
+  so nothing changes for it. `mtpblup` names its record columns as
+  `BnGStructs.trait_columns` does, without calling it.
+
+### Breaking changes
+
+None.
+
 ## v0.7.5 (2026-12-07)
 
 ### New
