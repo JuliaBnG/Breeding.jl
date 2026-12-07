@@ -164,6 +164,35 @@
                            genomic = (ids = lab[g], G = G, delta = δ, core = lab[g[1:8]],
                                      tau = 0.9, omega = 0.7))
         @test mc2.effects[1].Kinv ≈ mc.effects[1].Kinv
+        # matrix-free H⁻¹ (operator = true): the same BLUP as the explicit APY H⁻¹
+        mo = animal_model(dat; kw..., random = [:id => (:H, 1.0)], genomic = merge(gk, (; operator = true)))
+        @test mo.effects[1].Kinv isa RelationshipMatrices.HinvAPYOperator
+        @test mme(mo) isa MMEOperator
+        x = randn(rng, size(mc.effects[1].Kinv, 1))
+        @test mo.effects[1].Kinv * x ≈ mc.effects[1].Kinv * x
+        bo, bc = blup(mo; tol = 1e-12), blup(mc)
+        @test bo.random[1].id_y ≈ bc.random[1].id_y rtol = 1e-8
+        @test bo.fixed.estimate ≈ bc.fixed.estimate rtol = 1e-8
+        mx = animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                          genomic = merge(gk, (; operator = true, diag = :exact)))
+        @test blup(mx; tol = 1e-12).random[1].id_y ≈ bc.random[1].id_y rtol = 1e-8
+        # two traits, direct and maternal on the same operator
+        d2 = DataFrame(id = lab[11:N], dam = [dam[i] == 0 ? missing : lab[dam[i]] for i in 11:N],
+                       y1 = randn(rng, N - 10), y2 = randn(rng, N - 10), sex = rand(rng, ["F", "M"], N - 10))
+        G0 = [1.0 0.3 0.2 0.1; 0.3 1.2 0.1 0.2; 0.2 0.1 0.8 0.2; 0.1 0.2 0.2 0.9]
+        k2 = (; traits = [:y1, :y2], fixed = :sex, ped = P, R0 = [2.0 0.5; 0.5 1.5],
+              random = [(:id, :dam) => (:H, G0)])
+        b2o = blup(animal_model(d2; k2..., genomic = merge(gk, (; operator = true))); tol = 1e-12)
+        b2c = blup(animal_model(d2; k2..., genomic = gk))
+        @test Matrix(b2o.random[1][:, 2:end]) ≈ Matrix(b2c.random[1][:, 2:end]) rtol = 1e-7
+        @test_throws ArgumentError blup(mo; pev = true)
+        @test_throws ArgumentError reml(mo)
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], G = G, operator = true))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = (ids = lab[g], gt = gt, p = p, operator = true))
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],
+                                                genomic = merge(gk, (; diag = :exact)))
         # errors
         @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)])
         @test_throws ArgumentError animal_model(dat; kw..., random = [:id => (:H, 1.0)],

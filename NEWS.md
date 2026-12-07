@@ -1,5 +1,27 @@
 # Breeding.jl release notes
 
+## v0.7.5 (2026-12-07)
+
+### New
+
+- `animal_model` builds matrix-free single-step models:
+  `genomic = (ids, gt, p, core, …, operator = true)` keeps H⁻¹ as
+  `RelationshipMatrices.hinv_apy_operator` (option `diag`), so no part
+  of the APY block is stored. `mme(m)` then returns an `MMEOperator`,
+  and `blup(m)` solves it by block-Jacobi PCG. The estimates equal those
+  of the explicit APY H⁻¹ (one trait, and two traits with direct and
+  maternal effects).
+- `blup(m; pev = true)` and `reml(m)` reject such a model with an
+  `ArgumentError`, since both need the explicit matrix.
+
+### Breaking changes
+
+None.
+
+### Compat
+
+- RelationshipMatrices 0.7.13 (for `hinv_apy_operator`).
+
 ## v0.7.4 (2026-12-06)
 
 ### New
