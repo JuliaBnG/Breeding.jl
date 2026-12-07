@@ -23,7 +23,11 @@ and the maps back to the table:
 - `levels`: the labels of the levels of every random effect, in the order
   of its equations;
 - `components`: per random effect, the component names
-  (`"<column>_<trait>"`), in the order of the rows of its `G0`.
+  (`"<column>_<trait>"`), in the order of the rows of its `G0`;
+- `ngroups`: per random effect, the number of equations of unknown parent
+  groups, which follow those of the animals (0 without groups);
+- `grouplevels`: per random effect, the labels of all its groups, those
+  set to zero as reference levels included.
 """
 struct AnimalModel{R<:ResidualStructure}
     y::Vector{Float64}
@@ -36,6 +40,8 @@ struct AnimalModel{R<:ResidualStructure}
     fixed::DataFrame
     levels::Vector{Vector}
     components::Vector{Vector{String}}
+    ngroups::Vector{Int}
+    grouplevels::Vector{Vector}
 end
 
 Base.show(io::IO, m::AnimalModel) = print(io, "AnimalModel: ", length(m.traits), " trait(s), ",
@@ -45,7 +51,8 @@ Base.show(io::IO, m::AnimalModel) = print(io, "AnimalModel: ", length(m.traits),
 """
     animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
                  random = Pair[], ped = nothing, genomic = nothing, id = :id,
-                 sire = :sire, dam = :dam, R0) -> AnimalModel
+                 sire = :sire, dam = :dam, groups = nothing,
+                 group_variance = nothing, R0) -> AnimalModel
 
 Build a linear mixed model from a table of records, without forming the
 design matrices by hand:
@@ -112,6 +119,25 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
     ``n_c^2 + 2n_cn_n`` nonzeros of the APY block. [`mme`](@ref) then
     returns an [`MMEOperator`](@ref) and [`blup`](@ref) solves it by PCG;
     `blup(m; pev = true)` and [`reml`](@ref) need the explicit matrix.
+- `groups`: labels of unknown parent groups (Quaas and Pollak 1981;
+  Westell et al. 1988). A sire or dam in `ped` whose label is in
+  `groups` is that group instead of an animal; a label may not be both.
+  Every term with `K = :A` then uses the QP-transformed
+  ``\\mathbf{A}^{-1}`` of `RelationshipMatrices.ainv_upg`, with the
+  group equations after those of the animals, so its animal solutions
+  are total breeding values ``\\mathbf{Q}\\hat{\\mathbf{g}} +
+  \\hat{\\mathbf{a}}^*``. The groups are fixed effects: each needs records
+  on its descendants, else an `ArgumentError`. Groups confounded with
+  the fixed effects and the later groups are set to zero, as reference
+  levels (the first of a confounded set, as the first level of a fixed
+  factor). When every unknown parent is grouped, the rows of
+  ``\\mathbf{Q}`` sum to 1, so the groups are confounded with the mean and
+  the first group is set to zero (as in Mrode's Example 4.4). Not with `K = :H` (use
+  metafounders), [`reml`](@ref) or `blup(m; pev = true)`.
+- `group_variance`: a positive ``\\gamma`` makes the groups random with
+  ``\\operatorname{var}(\\mathbf{g}) = \\gamma\\mathbf{G}_0`` (adds
+  ``\\mathbf{I}/\\gamma`` to the group block of ``\\mathbf{K}^{-1}``),
+  which also keeps groups without informative records estimable.
 - `R0`: residual (co)variance matrix among traits (a number for one
   trait).
 
@@ -120,9 +146,9 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
 starting point of [`reml`](@ref); `animal_model(m, r)` puts the REML
 estimates `r` into the model.
 
-Not covered: different random effects for different traits, unknown
-parent groups, random regressions and heterogeneous residual classes,
-which still need [`RandomEffect`](@ref) and [`mme`](@ref) directly.
+Not covered: different random effects for different traits, random
+regressions and heterogeneous residual classes, which still need
+[`RandomEffect`](@ref) and [`mme`](@ref) directly.
 
 # Examples
 ```julia
@@ -135,7 +161,7 @@ est.random[1]      # EBV of every animal of the pedigree, one column per trait
 """
 function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
                       random = Pair[], ped = nothing, genomic = nothing, id = :id,
-                      sire = :sire, dam = :dam, R0)
+                      sire = :sire, dam = :dam, groups = nothing, group_variance = nothing, R0)
     df = DataFrame(data; copycols = false)
     trts = traits isa AbstractVector ? Symbol.(traits) : [Symbol(traits)]
     T = length(trts)
@@ -211,22 +237,56 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
                                    "for $p columns (empty subclasses or collinear factors)"))
 
     # pedigree
+    _usesK(K) = any(s -> s isa Pair && s.second isa Tuple && first(s.second) === K, random)
+    glabels = groups === nothing ? nothing : collect(groups)
+    if glabels !== nothing
+        isempty(glabels) && throw(ArgumentError("groups is empty; omit it for no unknown parent groups"))
+        allunique(glabels) || throw(ArgumentError("a group label is listed twice"))
+        ped === nothing && throw(ArgumentError("unknown parent groups need a pedigree `ped`"))
+        _usesK(:A) || throw(ArgumentError("unknown parent groups enter random terms with K = :A; there is none"))
+        _usesK(:H) && throw(ArgumentError("unknown parent groups are not supported with K = :H; " *
+                                          "use metafounders (RelationshipMatrices.hinv with Γ)"))
+    elseif group_variance !== nothing
+        throw(ArgumentError("group_variance needs unknown parent groups `groups`"))
+    end
+    if group_variance !== nothing
+        group_variance isa Real && group_variance > 0 ||
+            throw(ArgumentError("group_variance must be a positive number"))
+    end
     pedmap = nothing
+    gsire = gdam = nothing
     if ped !== nothing
         P = DataFrame(ped; copycols = false)
         for c in (id, sire, dam)
             hasproperty(P, c) || throw(ArgumentError("the pedigree has no column $c"))
         end
-        r = RelationshipMatrices.renumber(P[!, id], P[!, sire], P[!, dam])
+        if glabels === nothing
+            r = RelationshipMatrices.renumber(P[!, id], P[!, sire], P[!, dam])
+        else
+            gindex = Dict(l => g for (g, l) in enumerate(glabels))
+            for l in P[!, id]
+                haskey(gindex, l) && throw(ArgumentError("$(repr(l)) is both an animal and a group"))
+            end
+            r = RelationshipMatrices.renumber(P[!, id], P[!, sire], P[!, dam];
+                                              unknown = x -> haskey(gindex, x) || _unknown_label(x))
+            # parents coded for `ainv_upg`: animals > 0, group g as -g, ungrouped 0
+            gsire, gdam = Vector{Int}(r.sire), Vector{Int}(r.dam)
+            for (l, sl, dl) in zip(P[!, id], P[!, sire], P[!, dam])
+                a = r.index[l]
+                haskey(gindex, sl) && (gsire[a] = -gindex[sl])
+                haskey(gindex, dl) && (gdam[a] = -gindex[dl])
+            end
+        end
         pedmap = (labels = r.id, index = r.index, sire = r.sire, dam = r.dam)
     end
     Ainv = nothing
-    if any(s -> s isa Pair && s.second isa Tuple && first(s.second) === :A, random)
+    if _usesK(:A)
         pedmap === nothing && throw(ArgumentError("K = :A needs a pedigree `ped`"))
-        Ainv = SparseMatrixCSC{Float64,Int}(ainv(pedmap.sire, pedmap.dam))
+        Ainv = glabels === nothing ? SparseMatrixCSC{Float64,Int}(ainv(pedmap.sire, pedmap.dam)) :
+               _ainv_groups(gsire, gdam, length(glabels), group_variance)
     end
     Hinv = nothing
-    if any(s -> s isa Pair && s.second isa Tuple && first(s.second) === :H, random)
+    if _usesK(:H)
         pedmap === nothing && throw(ArgumentError("K = :H needs a pedigree `ped`"))
         genomic === nothing && throw(ArgumentError("K = :H needs the genotyped animals `genomic`"))
         Hinv = _hinv(pedmap, genomic)
@@ -236,6 +296,8 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
     effects = RandomEffect[]
     levels = Vector[]
     comps = Vector{String}[]
+    ngroups = Int[]
+    glevels = Vector[]
     for spec in random
         spec isa Pair || throw(ArgumentError("a random term is `term => G0` or `term => (K, G0)`"))
         cols = spec.first isa Tuple ? Symbol.(collect(spec.first)) : [Symbol(spec.first)]
@@ -253,6 +315,7 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
             Kinv = I
         elseif K === :A
             lv, index, Kinv = pedmap.labels, pedmap.index, Ainv
+            glabels === nothing || (lv = vcat(lv, glabels))
         elseif K === :H
             lv, index, Kinv = pedmap.labels, pedmap.index, Hinv
         elseif K isa Tuple && length(K) == 2
@@ -282,13 +345,69 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
                 push!(names, string(c, "_", trts[t]))
             end
         end
+        ng = K === :A && glabels !== nothing ? length(glabels) : 0
+        if ng > 0 && group_variance === nothing
+            keep = _fixed_groups(X, Zs, gsire, gdam, glabels)
+            Kinv = Kinv[keep, keep]
+            Zs = [Z[:, keep] for Z in Zs]
+            lv = lv[keep]
+        end
         push!(effects, RandomEffect(Zs, Kinv, G; name = join(cols, "+")))
         push!(levels, collect(lv))
         push!(comps, names)
+        push!(ngroups, length(lv) - (ng > 0 ? length(pedmap.labels) : length(lv)))
+        push!(glevels, ng > 0 ? copy(glabels) : [])
     end
 
     res = T == 1 ? Homogeneous(R[1, 1]) : MultiTrait(trait, row, R)
-    AnimalModel(y, X, effects, res, trts, row, trait, ftab, levels, comps)
+    AnimalModel(y, X, effects, res, trts, row, trait, ftab, levels, comps, ngroups, glevels)
+end
+
+# Fixed groups: the equations to keep (animals, then groups). Each group
+# needs records on its descendants. A group whose effect is confounded with
+# the fixed effects and the groups after it (e.g. with the mean, when every
+# unknown parent is grouped, since the rows of Q then sum to 1) is set to
+# zero, as a reference level: the first groups of a confounded set, as the
+# first level of a fixed factor.
+function _fixed_groups(X, Zs, s, d, glabels)
+    N, ng = length(s), length(glabels)
+    Q = group_contributions((sire = s, dam = d))
+    Q = size(Q, 2) < ng ? hcat(Q, zeros(N, ng - size(Q, 2))) : Q
+    cols = [[sparse(Z[:, 1:N] * Q[:, g]) for Z in Zs] for g = 1:ng]
+    for g = 1:ng
+        all(c -> nnz(dropzeros(c)) == 0, cols[g]) && throw(ArgumentError(
+            "group $(repr(glabels[g])) has no records on its descendants, so its effect is not " *
+            "estimable as a fixed effect; drop it, merge it, or give group_variance"))
+    end
+    W, rk = X, size(X, 2)
+    kept = Int[]
+    for g = ng:-1:1
+        Wg = hcat(W, cols[g]...)
+        if rank(qr(Wg)) == rk + length(cols[g])
+            W, rk = Wg, rk + length(cols[g])
+            push!(kept, N + g)
+        end
+    end
+    vcat(1:N, reverse(kept))
+end
+
+# An unknown parent, as `RelationshipMatrices.renumber` reads it by default.
+_unknown_label(x) = ismissing(x) || x === nothing
+_unknown_label(x::Integer) = x == 0
+_unknown_label(x::AbstractString) = isempty(x) || x == "0"
+
+# QP-transformed A⁻¹ with `ng` unknown parent groups (`ainv_upg`), padded to
+# N + ng when the last groups have no offspring, and with (1/γ) I added to
+# the group block for random groups, var(g) = γ G0.
+function _ainv_groups(s, d, ng, γ)
+    N = length(s)
+    A = SparseMatrixCSC{Float64,Int}(ainv_upg((sire = s, dam = d)))
+    if size(A, 1) < N + ng
+        I_, J_, V_ = findnz(A)
+        A = sparse(I_, J_, V_, N + ng, N + ng)
+    end
+    γ === nothing && return A
+    A + sparse(N+1:N+ng, N+1:N+ng, fill(1 / Float64(γ), ng), N + ng, N + ng)
 end
 
 # H⁻¹ over the animals of the renumbered pedigree
@@ -366,7 +485,8 @@ function animal_model(m::AnimalModel, r::REMLResult)
     effects = RandomEffect[RandomEffect(e.Z, e.Kinv, copy(G), e.name) for (e, G) in zip(m.effects, r.G0)]
     res = m.residual isa Homogeneous ? Homogeneous(r.σ²e) :
           MultiTrait(m.trait, m.row, r.R0[1])
-    AnimalModel(m.y, m.X, effects, res, m.traits, m.row, m.trait, m.fixed, m.levels, m.components)
+    AnimalModel(m.y, m.X, effects, res, m.traits, m.row, m.trait, m.fixed, m.levels, m.components,
+                m.ngroups, m.grouplevels)
 end
 
 """
@@ -410,11 +530,14 @@ end
 are passed on. Put the estimates into the model with
 `animal_model(m, r)`.
 """
-reml(m::AnimalModel; kw...) =
+function reml(m::AnimalModel; kw...)
+    any(>(0), m.ngroups) && throw(ArgumentError(
+        "reml with unknown parent groups is not supported; estimate the covariances without groups"))
     reml(m.y, m.X, [e for e in m.effects]; residual = m.residual, kw...)
+end
 
 """
-    blup(m::AnimalModel; pev = false, kw...) -> (fixed, random, solutions)
+    blup(m::AnimalModel; pev = false, kw...) -> (fixed, random, solutions, groups)
 
 Solve the mixed-model equations of `m` at its covariances (keywords go to
 [`solve_mme`](@ref)) and return the estimates as tables:
@@ -426,11 +549,16 @@ Solve the mixed-model equations of `m` at its covariances (keywords go to
   labels) and one column per component (`"<column>_<trait>"`); with
   `pev = true`, also `"pev_<column>_<trait>"`, the prediction-error
   variances from the selected inverse of the coefficient matrix;
-- `solutions`: the solution vector of [`mme`](@ref)`(m)`.
+- `solutions`: the solution vector of [`mme`](@ref)`(m)`;
+- `groups`: one `DataFrame` per random effect, as `random`, with the
+  solutions of its unknown parent groups, `0.0` for a group set to zero
+  as a reference level (no rows without groups).
 """
 function blup(m::AnimalModel; pev::Bool = false, kw...)
     pev && any(_isop, m.effects) && throw(ArgumentError(
         "pev = true needs every Kinv as a matrix; build the model without operator = true"))
+    pev && any(>(0), m.ngroups) && throw(ArgumentError(
+        "pev = true is not supported with unknown parent groups"))
     M = mme(m)
     x = solve_mme(M; kw...)
     b, us = solutions(M, x)
@@ -438,9 +566,10 @@ function blup(m::AnimalModel; pev::Bool = false, kw...)
     fixed.estimate = [c == 0 ? 0.0 : b[c] for c in m.fixed.column]
     P = pev ? [Breeding.pev(M, k) for k in eachindex(m.effects)] : nothing
     random = map(eachindex(m.effects)) do k
-        d = DataFrame(level = m.levels[k])
+        na = length(m.levels[k]) - m.ngroups[k]
+        d = DataFrame(level = m.levels[k][1:na])
         for (j, c) in enumerate(m.components[k])
-            d[!, c] = us[k][:, j]
+            d[!, c] = us[k][1:na, j]
         end
         if pev
             for (j, c) in enumerate(m.components[k])
@@ -449,5 +578,15 @@ function blup(m::AnimalModel; pev::Bool = false, kw...)
         end
         d
     end
-    (fixed = fixed, random = random, solutions = x)
+    groups = map(eachindex(m.effects)) do k
+        na = length(m.levels[k]) - m.ngroups[k]
+        at = Dict(l => na + j for (j, l) in enumerate(m.levels[k][na+1:end]))
+        gl = m.grouplevels[k]
+        d = DataFrame(level = gl)
+        for (j, c) in enumerate(m.components[k])
+            d[!, c] = [haskey(at, l) ? us[k][at[l], j] : 0.0 for l in gl]
+        end
+        d
+    end
+    (fixed = fixed, random = random, solutions = x, groups = groups)
 end

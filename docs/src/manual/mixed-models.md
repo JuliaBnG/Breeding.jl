@@ -120,11 +120,42 @@ m3 = animal_model(data; traits = :wwg, fixed = :sex, random = [:id => (:H, 20.0)
 blup(m3).random[1]
 ```
 
+Unknown parent groups (Quaas and Pollak 1981; Westell et al. 1988) are
+given by their labels in `groups`: a sire or dam with such a label is
+that group. The terms with `K = :A` then use the QP-transformed
+``\mathbf{A}^{-1}`` of `RelationshipMatrices.ainv_upg`, and their animal
+solutions are total breeding values ``\mathbf{Q}\hat{\mathbf{g}} +
+\hat{\mathbf{a}}^*``. The groups are fixed effects. Example 4.4 of Mrode
+(2014) puts unknown sires in group G1 and unknown dams in G2. Every
+unknown parent is then grouped, the rows of ``\mathbf{Q}`` sum to 1, and
+the groups are confounded with the mean, so G1 is set to zero as the
+reference, as in the book:
+
+```@example am
+ped4 = DataFrame(id = string.(1:8), sire = ["G1", "G1", "G1", "1", "3", "1", "4", "3"],
+                 dam = ["G2", "G2", "G2", "G2", "2", "2", "5", "6"])
+data4 = DataFrame(id = string.(4:8), sex = ["M", "F", "F", "M", "M"],
+                  wwg = [4.5, 2.9, 3.9, 3.5, 5.0])
+m4 = animal_model(data4; traits = :wwg, fixed = :sex, random = [:id => (:A, 20.0)],
+                  ped = ped4, groups = ["G1", "G2"], R0 = 40.0)
+est4 = blup(m4)
+est4.groups[1]
+```
+
+```@example am
+est4.random[1]
+```
+
+`group_variance = γ` makes the groups random, with
+``\operatorname{var}(\mathbf{g}) = \gamma\mathbf{G}_0``. Groups are
+not combined with `K = :H` (metafounders cover that case), [`reml`](@ref)
+or `pev = true`.
+
 [`reml`](@ref)`(m)` estimates the covariances from the model's starting
 values, and `animal_model(m, r)` returns the model with the estimates,
 ready for [`blup`](@ref). [`mme`](@ref)`(m)` gives the equations for the
 lower-level functions ([`pev_candidates`](@ref), the iterative solvers,
-…). Random regressions, unknown parent groups (also in ``\mathbf{H}^{-1}``),
+…). Random regressions, unknown parent groups in ``\mathbf{H}^{-1}``,
 heterogeneous residuals and random effects on some traits only are not
 built by `animal_model`;
 they use [`RandomEffect`](@ref) and [`mme`](@ref) directly.
