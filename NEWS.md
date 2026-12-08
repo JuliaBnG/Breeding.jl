@@ -1,6 +1,6 @@
 # Breeding.jl release notes
 
-## v0.7.8 (unreleased)
+## v0.7.8 (2026-12-08)
 
 ### New
 
@@ -28,7 +28,7 @@
 
 None.
 
-## v0.7.7 (unreleased)
+## v0.7.7 (2026-12-07)
 
 ### New
 
@@ -60,7 +60,7 @@ None.
 
 None. `AnimalModel` gains the fields `ngroups` and `grouplevels`.
 
-## v0.7.6 (unreleased)
+## v0.7.6 (2026-12-07)
 
 ### Changed
 
