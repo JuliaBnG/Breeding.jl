@@ -370,3 +370,92 @@ end
         @test e4.groups[1].level == vcat(gl, "G4") && e4.groups[1].id_y1[4] == 0.0
     end
 end
+
+@testset "animal_model: random effects on some traits only" begin
+    rng = Xoshiro(77)
+    N, nf = 150, 20
+    lab = ["b$i" for i = 1:N]
+    sire = [i <= nf ? "" : lab[rand(rng, 1:nf÷2)] for i = 1:N]
+    dam = [i <= nf ? "" : lab[rand(rng, nf÷2+1:nf)] for i = 1:N]
+    ped = DataFrame(id = lab, sire = sire, dam = dam)
+    recs = nf+1:N
+    nr = length(recs)
+    dat = DataFrame(id = lab[recs], herd = rand(rng, ["h1", "h2"], nr), dam = dam[recs],
+                    litter = [string(dam[i], "-", sire[i]) for i in recs])
+    dat.y1 = randn(rng, nr) .+ [count(==(d), dat.dam) / 10 for d in dat.dam]
+    dat.y2 = randn(rng, nr) .+ 0.5 .* dat.y1
+    dat.y1[1:5] .= NaN
+    dat.y2[6:12] .= NaN
+    G0a = [1.0 0.3; 0.3 0.8]
+    R0 = [1.0 0.2; 0.2 1.2]
+    spec = [:id => (:A, G0a), :dam => (:A, 0.3, :y1), :litter => (:I, 0.2, [:y2])]
+    m = animal_model(dat; traits = [:y1, :y2], fixed = [:herd], random = spec, ped = ped, R0 = R0)
+    @test m.components == [["id_y1", "id_y2"], ["dam_y1"], ["litter_y2"]]
+    @test [size(e.G0) for e in m.effects] == [(2, 2), (1, 1), (1, 1)]
+
+    @testset "equal to the model built by hand" begin
+        # Z of a term on trait t only: records of t, the level of their column
+        nobs = length(m.y)
+        function zt(col, t, lv)
+            idx = Dict(l => j for (j, l) in enumerate(lv))
+            incidence([m.trait[k] == t ? idx[dat[m.row[k], col]] : 0 for k = 1:nobs], length(lv))
+        end
+        @test m.effects[2].Z == zt(:dam, 1, m.levels[2])
+        @test m.effects[3].Z == zt(:litter, 2, m.levels[3])
+        @test nnz(m.effects[2].Z) == count(m.trait .== 1)
+        hand = [m.effects[1],
+                RandomEffect([zt(:dam, 1, m.levels[2])], m.effects[1].Kinv, fill(0.3, 1, 1); name = "dam"),
+                RandomEffect([zt(:litter, 2, m.levels[3])], I, fill(0.2, 1, 1); name = "litter")]
+        Mh = mme(m.y, m.X, hand; Rinv = Breeding._rinv(m.residual))
+        e = blup(m; pev = true)
+        @test e.solutions ≈ solve_mme(Mh) atol = 1e-12
+        @test names(e.random[2]) == ["level", "dam_y1", "pev_dam_y1"]
+        @test names(e.random[3]) == ["level", "litter_y2", "pev_litter_y2"]
+        @test e.random[2].pev_dam_y1 ≈ vec(Breeding.pev(Mh, 2)) atol = 1e-10
+        r = reml(m; maxiter = 30)
+        rh = reml(m.y, m.X, hand; residual = m.residual, maxiter = 30)
+        @test r.logL ≈ rh.logL atol = 1e-8
+        @test all(r.G0[k] ≈ rh.G0[k] for k = 1:3)
+        @test isfinite(r.logL) && size(r.G0[2]) == (1, 1)
+        @test size(blup(animal_model(m, r)).random[2]) == (length(m.levels[2]), 2)
+    end
+
+    @testset "separate traits equal single-trait analyses" begin
+        Gd = [1.0 0.0; 0.0 0.8]
+        Rd = [1.0 0.0; 0.0 1.2]
+        sp2 = [:id => (:A, Gd), :litter => (:I, 0.2, :y1)]
+        e2 = blup(animal_model(dat; traits = [:y1, :y2], fixed = [:herd], random = sp2, ped = ped, R0 = Rd))
+        e1 = blup(animal_model(dat; traits = :y1, fixed = [:herd],
+                               random = [:id => (:A, 1.0), :litter => 0.2], ped = ped, R0 = 1.0))
+        eb = blup(animal_model(dat; traits = :y2, fixed = [:herd], random = [:id => (:A, 0.8)],
+                               ped = ped, R0 = 1.2))
+        @test e2.random[1].id_y1 ≈ e1.random[1].id_y1 atol = 1e-9
+        @test e2.random[1].id_y2 ≈ eb.random[1].id_y2 atol = 1e-9
+        @test e2.random[2].litter_y1 ≈ e1.random[2].litter_y1 atol = 1e-9
+        @test e2.fixed.estimate ≈ vcat(e1.fixed.estimate, eb.fixed.estimate) atol = 1e-9
+    end
+
+    @testset "with unknown parent groups" begin
+        gped = DataFrame(id = lab, sire = [s == "" ? "GS" : s for s in sire],
+                         dam = [d == "" ? (i % 2 == 0 ? "GA" : "GB") : d for (i, d) in enumerate(dam)])
+        Gd = [1.0 0.0; 0.0 0.8]
+        Rd = [1.0 0.0; 0.0 1.2]
+        kw = (; fixed = [:herd], ped = gped, groups = ["GS", "GA", "GB"])
+        e2 = blup(animal_model(dat; kw..., traits = [:y1, :y2], R0 = Rd,
+                               random = [:id => (:A, Gd), :dam => (:A, 0.3, :y1)]))
+        e1 = blup(animal_model(dat; kw..., traits = :y1, R0 = 1.0,
+                               random = [:id => (:A, 1.0), :dam => (:A, 0.3)]))
+        @test e2.random[2].dam_y1 ≈ e1.random[2].dam_y1 atol = 1e-8
+        @test e2.groups[2].dam_y1 ≈ e1.groups[2].dam_y1 atol = 1e-8
+        @test e2.random[1].id_y1 ≈ e1.random[1].id_y1 atol = 1e-8
+    end
+
+    @testset "errors" begin
+        kw = (; traits = [:y1, :y2], fixed = [:herd], ped = ped, R0 = R0)
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:dam => (:A, 0.3, :y3)])
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:dam => (:A, 0.3, [:y1, :y1])])
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:dam => (:A, 0.3, Symbol[])])
+        @test_throws DimensionMismatch animal_model(dat; kw..., random = [:dam => (:A, G0a, :y1)])
+        @test_throws ArgumentError animal_model(dat; kw..., random = [:dam => (:A, 0.3, :y1, 1)])
+    end
+end

@@ -102,6 +102,20 @@ m2 = animal_model(data; traits = :wwg, fixed = :sex,
 blup(m2).random[1]
 ```
 
+A third element restricts a term to some traits. Here a second trait,
+post-weaning gain (made-up values), has a direct genetic effect but no
+maternal effect: the maternal term covers weaning gain only, and its
+`G0` is then that of one component:
+
+```@example am
+data.pwg = [6.1, 5.0, 5.6, 5.2, 6.4]
+G0d = [20.0 6.0; 6.0 30.0]
+m5 = animal_model(data; traits = [:wwg, :pwg], fixed = :sex, ped = ped,
+                  random = [:id => (:A, G0d), :dam => (:A, 10.0, :wwg)],
+                  R0 = [40.0 10.0; 10.0 50.0])
+blup(m5).random[2]
+```
+
 For single-step GBLUP, the term `:id => (:H, G0)` uses
 ``\mathbf{H}^{-1} = \mathbf{A}^{-1} + \operatorname{diag}(0,
 \tau\mathbf{G}^{*-1} - \omega\mathbf{A}_{22}^{-1})`` from
