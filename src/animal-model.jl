@@ -79,13 +79,14 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
   dropped from that trait.
 - `covariates`: numeric columns fitted as linear regressions within
   trait; given as `fixed`.
-- `random`: a vector of `term => G0` or `term => (K, G0)`.
+- `random`: a vector of `term => G0`, `term => (K, G0)` or
+  `term => (K, G0, traits)`.
   - `term` is a column name, or a tuple of columns whose values index the
     same levels, e.g. `(:id, :dam)` for correlated direct and maternal
     genetic effects. A `missing` value gives no contribution for that
     record (e.g. an unknown dam).
   - `K` is `:I` (the default; levels independent, levels = the sorted
-    values found in the table), `:A` (numerator relationships from
+    values found in the records of the term's traits), `:A` (numerator relationships from
     `ped`; levels = the animals of the pedigree), `:H` (single step: the
     pedigree combined with the genomic relationships of `genomic`; levels
     = the animals of the pedigree), or `(Kinv, labels)`, a
@@ -95,6 +96,11 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
     ordered column-major: `(column 1, trait 1), (column 1, trait 2), …,
     (column 2, trait 1), …`. With one trait and one column it may be a
     number.
+  - `traits` (a trait name or a vector of them) restricts the term to
+    those traits: records of other traits get no contribution from it,
+    and `G0` covers only the listed traits, in the order given, e.g.
+    `:dam => (:A, 5.0, :ww)` for a maternal effect on weaning weight
+    only. Without it the term covers every trait.
 - `ped`: the pedigree, a table with columns `id`, `sire` and `dam`
   holding labels of the same type as the table (unknown parents `0`,
   `""`, `"0"`, `missing` or `nothing`). It is recoded by
@@ -146,9 +152,8 @@ goes to [`blup`](@ref), [`mme`](@ref) and [`reml`](@ref).
 starting point of [`reml`](@ref); `animal_model(m, r)` puts the REML
 estimates `r` into the model.
 
-Not covered: different random effects for different traits, random
-regressions and heterogeneous residual classes, which still need
-[`RandomEffect`](@ref) and [`mme`](@ref) directly.
+Not covered: random regressions and heterogeneous residual classes,
+which still need [`RandomEffect`](@ref) and [`mme`](@ref) directly.
 
 # Examples
 ```julia
@@ -299,18 +304,36 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
     ngroups = Int[]
     glevels = Vector[]
     for spec in random
-        spec isa Pair || throw(ArgumentError("a random term is `term => G0` or `term => (K, G0)`"))
+        spec isa Pair || throw(ArgumentError(
+            "a random term is `term => G0`, `term => (K, G0)` or `term => (K, G0, traits)`"))
         cols = spec.first isa Tuple ? Symbol.(collect(spec.first)) : [Symbol(spec.first)]
-        K, G0 = spec.second isa Tuple ? spec.second : (:I, spec.second)
+        sp = spec.second isa Tuple ? spec.second : (:I, spec.second)
+        length(sp) in (2, 3) || throw(ArgumentError(
+            "a random term is `term => G0`, `term => (K, G0)` or `term => (K, G0, traits)`"))
+        K, G0 = sp[1], sp[2]
+        # the traits of the term (indices into trts), all by default
+        tt = if length(sp) == 3
+            ts = sp[3] isa AbstractVector ? Symbol.(sp[3]) : [Symbol(sp[3])]
+            isempty(ts) && throw(ArgumentError("the traits of $(Tuple(cols)) are empty"))
+            allunique(ts) || throw(ArgumentError("a trait of $(Tuple(cols)) is listed twice"))
+            for t in ts
+                t in trts || throw(ArgumentError("$t, a trait of $(Tuple(cols)), is not among the traits"))
+            end
+            [findfirst(==(t), trts) for t in ts]
+        else
+            collect(1:T)
+        end
         for c in cols
             hasproperty(df, c) || throw(ArgumentError("the table has no column $c"))
         end
-        m = length(cols) * T
+        m = length(cols) * length(tt)
         G = G0 isa Real ? fill(Float64(G0), 1, 1) : Matrix{Float64}(G0)
         size(G) == (m, m) || throw(DimensionMismatch(
-            "G0 of $(Tuple(cols)) must be $m × $m ($(length(cols)) column(s) × $T trait(s))"))
+            "G0 of $(Tuple(cols)) must be $m × $m ($(length(cols)) column(s) × " *
+            "$(length(tt)) trait(s))"))
         if K === :I
-            lv = sort(unique(v for c in cols for v in df[row, c] if !ismissing(v)))
+            trow = [row[k] for k = 1:nobs if trait[k] in tt]   # the records of the term's traits
+            lv = sort(unique(v for c in cols for v in df[trow, c] if !ismissing(v)))
             index = Dict(l => j for (j, l) in enumerate(lv))
             Kinv = I
         elseif K === :A
@@ -332,15 +355,16 @@ function animal_model(data; traits, fixed = Symbol[], covariates = Symbol[],
         names = String[]
         for c in cols
             vc = df[!, c]
-            lvl = map(row) do i
-                v = vc[i]
+            lvl = map(1:nobs) do k
+                trait[k] in tt || return 0           # a record of a trait outside the term
+                v = vc[row[k]]
                 ismissing(v) && return 0
                 j = get(index, v, 0)
                 j == 0 && throw(ArgumentError("$(repr(v)) in column $c is not a level of its " *
                                               (K in (:A, :H) ? "pedigree" : "Kinv")))
                 j
             end
-            for t = 1:T
+            for t in tt
                 push!(Zs, incidence([trait[k] == t ? lvl[k] : 0 for k = 1:nobs], q))
                 push!(names, string(c, "_", trts[t]))
             end

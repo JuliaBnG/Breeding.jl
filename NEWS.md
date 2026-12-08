@@ -1,5 +1,33 @@
 # Breeding.jl release notes
 
+## v0.7.8 (unreleased)
+
+### New
+
+- Random effects on some traits only: a random term of `animal_model`
+  takes the traits it covers as a third element, `term => (K, G0,
+  traits)`.
+  - For example, `:dam => (:A, 5.0, :ww)` is a maternal effect on
+    weaning weight only.
+  - Records of other traits get no contribution from the term, and `G0`
+    covers only the listed traits.
+  - BLUP, PEV and REML all work, and so do unknown parent groups.
+- Validated:
+  - against the same model built by hand with `RandomEffect` (solutions,
+    PEV, REML log-likelihood and estimates);
+  - against separate single-trait analyses when traits are uncorrelated,
+    with and without unknown parent groups.
+  - Models without `traits` give bitwise the same results as 0.7.7.
+
+### Changed
+
+- The levels of a `K = :I` term are those found in the records of its
+  traits; for terms that cover every trait, nothing changes.
+
+### Breaking changes
+
+None.
+
 ## v0.7.7 (unreleased)
 
 ### New
