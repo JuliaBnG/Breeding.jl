@@ -1,8 +1,10 @@
 # Breeding.ocs against the GENCONT-2 executable (Dagnachew & Meuwissen
-# 2016), on simulated pedigrees with discrete generations.
+# 2016), on simulated pedigrees with discrete or overlapping generations.
 #
 #   GENCONT2=/path/to/gencont-2 [GC2_WORK=dir] [GC2_TIMEOUT=seconds] \
 #       julia --project=. validation/gencont2/validate.jl [NCAND]
+#   ... validate.jl overlap [NPER] [Q]    (overlapping generations: Q yearly
+#                                          cohorts of NPER candidates)
 #
 # GENCONT-2 is a closed-source Linux executable (github.com/theomeuwissen/
 # gencont2); it is not part of this repository. Each case is written to a
@@ -83,7 +85,28 @@ function run_gc2(dir, sim, sex, par; cols = "id sex ebv", extra = nothing)
     return (c = [get(c, i, 0.0) for i in sim.cand], conv = conv, time = t)
 end
 
-function compare(name, sim, sex, A, kw, par; cols = "id sex ebv", extra = nothing, dir)
+# the relationship that the constraint is on: c'Ac, or with overlapping
+# generations Meuwissen and Sonesson's Eq. 7B (GENCONT-2's "Population
+# Average Relationship (solution)"), computed from its definition
+function eq7b(c, A, age, sex, r)
+    q = size(r, 1)
+    n = length(c)
+    cls(i, s) = findall(k -> age[k] == i && sex[k] == s, 1:n)
+    avgrel(I, J) = I == J ? (sum(A[I, I]) - sum(A[i, i] for i in I)) / (length(I) * (length(I) - 1)) :
+                   sum(A[I, J]) / (length(I) * length(J))
+    ra = r[1, 1] + r[1, 2]
+    bs = [(i, s) for s = 1:2 for i = 1:q-1]
+    J = zeros(n, length(bs))
+    for (j, (i, s)) in enumerate(bs), k in cls(i, s)
+        J[k, j] = 1 / length(cls(i, s))
+    end
+    rb = [r[i+1, s] for (i, s) in bs]
+    Abb = [avgrel(cls(g...), cls(h...)) for g in bs, h in bs]
+    return ra^2 * dot(c, A * c) + 2ra * dot(c, A * J * rb) + rb' * Abb * rb
+end
+
+function compare(name, sim, sex, A, kw, par; cols = "id sex ebv", extra = nothing, dir,
+        rel = (c, r) -> dot(c, A * c))
     tj = @elapsed r = ocs(sim.ebv, sex, A; kw...)
     g = try
         run_gc2(joinpath(dir, name), sim, sex, par; cols = cols, extra = extra)
@@ -95,7 +118,7 @@ function compare(name, sim, sex, A, kw, par; cols = "id sex ebv", extra = nothin
     cg = g.c
     gainj, gaing = dot(r.c, sim.ebv), dot(cg, sim.ebv)
     @printf("%-26s gain %9.5f %9.5f  c'Ac %8.5f %8.5f  nsel %3d %3d  max|Δc| %.1e  %s%s  t %.2f/%.2f s\n",
-        name, gainj, gaing, r.cAc, dot(cg, A * cg), count(>(1e-9), r.c), count(>(1e-9), cg),
+        name, gainj, gaing, r.cAc, rel(cg, r), count(>(1e-9), r.c), count(>(1e-9), cg),
         maximum(abs, r.c .- cg), r.converged ? "" : "J-noconv ", g.conv ? "" : "G-noconv", tj, g.time)
     return r, cg
 end
@@ -131,6 +154,68 @@ function main(ncand = 400)
         extra = [(cprev[k], Int(avail[k])) for k = 1:ncand], dir = dir)
 end
 
+# Overlapping generations: yearly cohorts of `nper` (half males); the
+# parents of a cohort are the best `nsire` males and `ndam` females on TBV
+# among the animals of ages 1..q. Candidates: the last q cohorts, age class
+# 1 the youngest.
+function simulate_ov(rng; nyear = 10, nper = 200, q = 3, nsire = 10, ndam = 50)
+    sire, dam = zeros(Int, nper * q), zeros(Int, nper * q)
+    tbv = randn(rng, nper * q)
+    born = repeat(1:q, inner = nper)
+    for y = q+1:nyear
+        pool = findall(b -> y - q ≤ b ≤ y - 1, born)
+        sires = sort(filter(isodd, pool); by = i -> -tbv[i])[1:nsire]
+        dams = sort(filter(iseven, pool); by = i -> -tbv[i])[1:ndam]
+        for _ = 1:nper
+            s, d = rand(rng, sires), rand(rng, dams)
+            push!(sire, s)
+            push!(dam, d)
+            push!(born, y)
+            push!(tbv, (tbv[s] + tbv[d]) / 2 + randn(rng) * sqrt(0.5))
+        end
+    end
+    cand = findall(b -> b > nyear - q, born)
+    ebv = 0.7 .* tbv[cand] .+ randn(rng, length(cand)) .* sqrt(1 - 0.49)
+    return (sire = sire, dam = dam, cand = cand, ebv = ebv, age = nyear + 1 .- born[cand])
+end
+
+function main_overlap(nper = 200, q = 3)
+    rng = Xoshiro(20261215)
+    sim = simulate_ov(rng; nyear = 3q + 1, nper = nper, q = q, nsire = max(10, nper ÷ 20),
+        ndam = max(20, nper ÷ 4))
+    n = length(sim.cand)
+    sex = [isodd(i) ? 1 : 2 for i in sim.cand]
+    A = nrm((sire = sim.sire, dam = sim.dam), sim.cand)
+    dir = get(ENV, "GC2_WORK", mktempdir())
+    println("overlapping generations: $q age classes of $nper, candidates $n, pedigree ",
+        length(sim.sire), ", work in ", dir)
+    rel = (c, r) -> eq7b(c, A, sim.age, sex, r.r)
+    cols = "id sex age avail ebv"
+    all1 = [(sim.age[k], 1) for k = 1:n]
+    for df in (0.05, 0.01, 0.005)
+        compare("overlap deltaF $df", sim, sex, A, (constraint = (:deltaF, df), age = sim.age),
+            "overlap yes\nconstraint deltaf $df"; cols = cols, extra = all1, dir = dir, rel = rel)
+    end
+    r = ocs(sim.ebv, sex, A; constraint = (:deltaF, 0.01), age = sim.age)
+    K = round(r.K, digits = 4)
+    compare("overlap relat $K", sim, sex, A, (constraint = (:relat, K), age = sim.age),
+        "overlap yes\nconstraint relat $K"; cols = cols, extra = all1, dir = dir, rel = rel)
+    avail = rand(Xoshiro(1), n) .≥ 0.3                 # 30 % unavailable
+    compare("overlap avail 70%", sim, sex, A, (constraint = (:deltaF, 0.01), age = sim.age, avail = avail),
+        "overlap yes\nconstraint deltaf 0.01"; cols = cols,
+        extra = [(sim.age[k], Int(avail[k])) for k = 1:n], dir = dir, rel = rel)
+    compare("overlap minim", sim, sex, A, (constraint = :minim, age = sim.age),
+        "overlap yes\nconstraint minim"; cols = cols, extra = all1, dir = dir, rel = rel)
+    # Meuwissen and Sonesson's iteration of r (no GENCONT-2 counterpart)
+    t = @elapsed ri = ocs(sim.ebv, sex, A; constraint = (:deltaF, 0.01), age = sim.age, r = :iterate)
+    @printf("%-26s gain %9.5f  r'Ār %8.5f  nsel %3d  converged %s, %d solves  t %.2f s\n",
+        "overlap r = :iterate", ri.gain, ri.cAc, count(>(1e-9), ri.c), ri.converged, ri.iterations, t)
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
-    main(length(ARGS) > 0 ? parse(Int, ARGS[1]) : 400)
+    if length(ARGS) > 0 && ARGS[1] == "overlap"
+        main_overlap((parse(Int, a) for a in ARGS[2:end])...)
+    else
+        main(length(ARGS) > 0 ? parse(Int, ARGS[1]) : 400)
+    end
 end

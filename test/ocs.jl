@@ -332,3 +332,102 @@ end
     @test_throws ArgumentError ocs(u, sex, A; cmax = 0.001)   # cannot reach ½
     @test occursin("selected", sprint(show, r))
 end
+
+@testset "ocs with overlapping generations" begin
+    # yearly cohorts of 80 (odd ids male); parents of a cohort drawn among
+    # the animals of the previous 3 years; candidates: the last 3 cohorts
+    rng = Xoshiro(1998)
+    nper, q, ny = 80, 3, 8
+    sire, dam, born = zeros(Int, nper * q), zeros(Int, nper * q), repeat(1:q, inner = nper)
+    for y = q+1:ny, _ = 1:nper
+        pool = findall(b -> y - q ≤ b ≤ y - 1, born)
+        push!(sire, rand(rng, filter(isodd, pool)[1:12]))
+        push!(dam, rand(rng, filter(iseven, pool)[1:40]))
+        push!(born, y)
+    end
+    cand = findall(b -> b > ny - q, born)
+    A = nrm((sire = sire, dam = dam), cand)
+    n = length(cand)
+    age = ny + 1 .- born[cand]                     # 1 = youngest
+    sex = [isodd(i) ? 1 : 2 for i in cand]
+    u = randn(rng, n) .+ 0.3 .* (3 .- age)         # younger animals better
+    avail = trues(n)
+    avail[rand(rng, 1:n, 40)] .= false
+
+    # Meuwissen and Sonesson's Eq. 7B and its gradient, from the definitions
+    cls(i, s) = findall(k -> age[k] == i && sex[k] == s, 1:n)
+    function avgrel(I, J)
+        I == J || return sum(A[I, J]) / (length(I) * length(J))
+        (sum(A[I, I]) - sum(A[i, i] for i in I)) / (length(I) * (length(I) - 1))
+    end
+    function eq7b(c, r)
+        ra = r[1, 1] + r[1, 2]
+        bs = [(i, s) for s = 1:2 for i = 1:q-1]
+        J = zeros(n, length(bs))
+        for (j, (i, s)) in enumerate(bs), k in cls(i, s)
+            J[k, j] = 1 / length(cls(i, s))
+        end
+        rb = [r[i+1, s] for (i, s) in bs]
+        Abb = [avgrel(cls(g...), cls(h...)) for g in bs, h in bs]
+        v = ra^2 * dot(c, A * c) + 2ra * dot(c, A * J * rb) + rb' * Abb * rb
+        return v, 2ra^2 .* (A * c) .+ 2ra .* (A * J * rb)
+    end
+    function kkt7b(res; minim = false, tol = 1e-8)
+        v, ∇ = eq7b(res.c, res.r)
+        g = (minim ? zeros(n) : u) .- (minim ? 1.0 : res.λ₀) .* ∇
+        for i in eachindex(res.c)
+            avail[i] || continue
+            gv = g[i] - res.λ[sex[i]]
+            res.c[i] > 1e-10 ? (abs(gv) ≤ tol || return false) : (gv ≤ tol || return false)
+        end
+        return true
+    end
+
+    # r from availability (GENCONT-2): each available animal used equally
+    P = [count(k -> age[k] == j && sex[k] == s && avail[k], 1:n) / (2count(k -> sex[k] == s && avail[k], 1:n))
+         for j = 1:q, s = 1:2]
+    L = sum(j * P[j, s] for j = 1:q, s = 1:2)
+    rv = [sum(P[j, s] for j = i:q) / L for i = 1:q, s = 1:2]
+    G = [(j, s) for s = 1:2 for j = 1:q]
+    Ā = vec(P)' * [avgrel(cls(g...), cls(h...)) for g in G, h in G] * vec(P)
+
+    res = ocs(u, sex, A; constraint = (:deltaF, 0.01), age = age, avail = avail)
+    @test res.r ≈ rv
+    @test sum(res.r) ≈ 1
+    @test res.Abar ≈ Ā
+    @test res.K ≈ Ā + 0.02 * (1 - Ā / 2)
+    @test res.feasible && res.converged
+    @test res.cAc ≈ eq7b(res.c, res.r)[1]
+    @test res.cAc ≈ res.K rtol = 1e-10
+    @test sum(res.c[sex .== 1]) ≈ 0.5 && sum(res.c[sex .== 2]) ≈ 0.5
+    @test all(res.c[.!avail] .== 0)
+    @test kkt7b(res)
+
+    # a given r: the same as :avail when it is the :avail r
+    @test ocs(u, sex, A; constraint = (:deltaF, 0.01), age = age, avail = avail, r = rv).c == res.c
+
+    # Meuwissen and Sonesson's iteration: a fixed point r = r(c)
+    ri = ocs(u, sex, A; constraint = (:deltaF, 0.01), age = age, avail = avail, r = :iterate)
+    @test ri.converged && ri.feasible
+    Pc = [sum(ri.c[k] for k = 1:n if age[k] == j && sex[k] == s; init = 0.0) for j = 1:q, s = 1:2]
+    Lc = sum(j * Pc[j, s] for j = 1:q, s = 1:2)
+    @test maximum(abs, ri.r .- [sum(Pc[j, s] for j = i:q) / Lc for i = 1:q, s = 1:2]) ≤ 1e-6
+    @test ri.K == res.K
+    @test kkt7b(ri)
+
+    # minimum, relationship constraint and one age class
+    rm = ocs(u, sex, A; constraint = :minim, age = age, avail = avail)
+    @test kkt7b(rm; minim = true)
+    @test rm.cAc < res.cAc
+    rr = ocs(u, sex, A; constraint = (:relat, res.cAc), age = age, avail = avail)
+    @test rr.c ≈ res.c atol = 1e-9
+    d = ocs(u, sex, A; constraint = (:deltaF, 0.01))
+    o = ocs(u, sex, A; constraint = (:deltaF, 0.01), age = ones(Int, n))
+    @test o.Abar == d.Abar && o.K == d.K && o.c ≈ d.c && o.cAc ≈ d.cAc
+
+    @test_throws ArgumentError ocs(u, sex, A; age = age, r = :foo)
+    @test_throws DimensionMismatch ocs(u, sex, A; age = age, r = ones(2, 2) ./ 4)
+    @test_throws ArgumentError ocs(u, sex, A; age = age, r = fill(0.5, q, 2))
+    @test_throws ArgumentError ocs(u, sex, A; age = replace(age, 3 => 0))
+    @test_throws DimensionMismatch ocs(u, sex, A; age = age[1:end-1])
+end

@@ -26,10 +26,12 @@ The result of [`ocs`](@ref).
   to its share (½ per sex). `c ./ 0.5` are proportions of a sex's
   offspring, GENCONT-2's `%_progeny / 100`.
 - `K::Float64`: the constraint on ``\\mathbf{c}'\\mathbf{A}\\mathbf{c}``
-  (`Inf` for `:minim`).
+  (`Inf` for `:minim`); with overlapping generations, on ``\\mathbf{r}'\\bar{\\mathbf{A}}\\mathbf{r}``.
 - `cAc::Float64`: ``\\mathbf{c}'\\mathbf{A}\\mathbf{c}`` of the solution, the
   average relationship of the selected parents weighted by their
-  contributions.
+  contributions; with overlapping generations, the constrained
+  ``\\mathbf{r}'\\bar{\\mathbf{A}}\\mathbf{r}`` of the population after
+  selection (Meuwissen and Sonesson 1998, Eq. 7B).
 - `Abar::Float64`: the candidates' current average relationship ``\\bar A``
   used in `(:deltaF, ΔF)` (see [`ocs`](@ref)).
 - `gain::Float64`: ``\\mathbf{c}'\\mathbf{u}``.
@@ -42,6 +44,9 @@ The result of [`ocs`](@ref).
 - `converged::Bool`: `false` if the active set did not settle (then `c`
   are the last contributions, not proven optimal).
 - `iterations::Int`: closed-form solves.
+- `r::Matrix{Float64}`: with overlapping generations, the long-term
+  contributions ``r(i, g)`` of age class `i` of group `g` used in the
+  constraint (they sum to 1); empty otherwise.
 """
 struct OCSResult
     c::Vector{Float64}
@@ -56,6 +61,7 @@ struct OCSResult
     feasible::Bool
     converged::Bool
     iterations::Int
+    r::Matrix{Float64}
 end
 
 function Base.show(io::IO, r::OCSResult)
@@ -81,7 +87,8 @@ end
 """
     ocs(u, group, A; constraint = (:deltaF, 0.01), share = nothing,
             cmax = nothing, cmin = nothing, nsel = nothing,
-            cprev = nothing, avail = nothing, maxiter = 10_000) -> OCSResult
+            cprev = nothing, avail = nothing, age = nothing, r = :avail,
+            rtol = 1e-6, maxouter = 100, maxiter = 10_000) -> OCSResult
 
 Optimum contribution selection for large numbers of candidates, with the
 options of GENCONT-2 (Dagnachew and Meuwissen, 2016, *Genet. Sel. Evol.*
@@ -126,12 +133,48 @@ together contributing 1.
   relationship, and a candidate can get more on top.
 - `avail`: `false` for candidates that cannot be selected (they still
   count through `cprev`). Default all available.
+- `age`: age class of each candidate (integers, 1 the youngest) for
+  overlapping generations (Meuwissen and Sonesson 1998). `A` then covers
+  the animals of all age classes, available or not; with `avail`, only
+  some of them can be selected. See *Overlapping generations* below.
+- `r`: with `age`, the long-term contributions of the age classes:
+  `:avail` (default, as GENCONT-2), `:iterate` (Meuwissen and Sonesson's
+  iteration), or a matrix of age classes × groups that sums to 1.
+- `rtol`, `maxouter`: convergence tolerance (largest change of an
+  element of r) and the maximum number of rounds of `r = :iterate`.
 
 # Returns
 A [`OCSResult`](@ref). Without `cmin` and `nsel` the solution is the
 exact optimum (it satisfies the KKT conditions); with them it is the
 heuristic of GENCONT-2. If ``K`` is below the minimum attainable, the
 minimum-relationship contributions are returned with `feasible = false`.
+
+# Overlapping generations
+With `age`, the constraint is on the average relationship of the
+population after selection, ``\\mathbf{r}'\\bar{\\mathbf{A}}\\mathbf{r}``
+(Meuwissen and Sonesson 1998, Eq. 7B):
+```math
+r_a^2\\,\\mathbf{c}'\\mathbf{A}\\mathbf{c} + 2r_a\\,\\mathbf{c}'\\mathbf{A}\\mathbf{J}\\mathbf{r}_b
++ \\mathbf{r}_b'\\bar{\\mathbf{A}}_{bb}\\mathbf{r}_b \\le K,
+```
+where classes are age × group, ``\\bar{\\mathbf{A}}`` holds the average
+relationships within and between classes (over all animals of a class,
+self-relationships excluded), ``r_a`` is the long-term contribution of the
+new progeny and ``\\mathbf{r}_b`` that of the classes that remain, one age
+older. The long-term contributions follow from the use of the age classes:
+with ``P(j, g)`` the contribution of class ``(j, g)`` and ``L = \\sum j P``
+the generation interval, ``r(i, g) = \\sum_{j \\ge i} P(j, g)/L``.
+
+- `r = :avail` takes ``P`` from availability, each available candidate used
+  equally, as GENCONT-2 does. The constraint is then fixed, and the
+  solution exact.
+- `r = :iterate` takes ``P`` from the contributions, iterated with a
+  relaxation factor that starts at ½ and is halved when r moves away
+  (Meuwissen and Sonesson 1998), starting from `:avail`.
+
+``\\bar A`` for `(:deltaF, ΔF)` is ``\\mathbf{P}'\\bar{\\mathbf{A}}\\mathbf{P}`` with
+``P`` from availability, in all three cases. GENCONT-2's `overlap yes` is
+`r = :avail`.
 
 # Algorithm
 An active-set method on the closed-form Lagrangian solution of Meuwissen
@@ -153,6 +196,10 @@ function ocs(
     nsel = nothing,
     cprev = nothing,
     avail = nothing,
+    age = nothing,
+    r = :avail,
+    rtol::Real = 1e-6,
+    maxouter::Integer = 100,
     maxiter::Integer = 10_000,
 )
     n = length(u_in)
@@ -196,7 +243,8 @@ function ocs(
         sum(hi[gi .== g]) ≥ sh[g] - 1e-12 ||
             throw(ArgumentError("group $(labels[g]) cannot reach its share within cmax"))
     end
-    Abar = _gc_abar(A, gi, G, sh)
+    ov = age === nothing ? nothing : _gc_overlap(A, gi, G, sh, age, av)
+    Abar = ov === nothing ? _gc_abar(A, gi, G, sh) : ov.Abar
     minim = constraint === :minim
     K = if minim
         Inf
@@ -207,16 +255,159 @@ function ocs(
     else
         throw(ArgumentError("constraint must be (:deltaF, ΔF), (:relat, K) or :minim"))
     end
-    p = _GcProblem(u, gi, G, sh, A, K, minim, zeros(n), 0.0)
+    ov === nothing && return _gc_run(u, gi, G, sh, A, K, minim, zeros(n), 0.0, 1.0,
+        lo, hi, mn, labels, Abar, maxiter, zeros(0, G))
+    rv = if r === :avail || r === :iterate
+        ov.r
+    elseif r isa AbstractMatrix
+        size(r) == size(ov.r) || throw(DimensionMismatch("r must be $(size(ov.r, 1)) × $G (age classes × groups)"))
+        all(≥(0), r) && sum(r) ≈ 1 || throw(ArgumentError("r must be ≥ 0 and sum to 1"))
+        Matrix{Float64}(r)
+    else
+        throw(ArgumentError("r must be :avail, :iterate or a matrix of age classes × groups"))
+    end
+    res = _gc_run_overlap(u, gi, G, sh, A, K, minim, ov, rv, lo, hi, mn, labels, Abar, maxiter)
+    r === :iterate || return res
+    # Meuwissen and Sonesson (1998): r from the contributions, iterated with
+    # a relaxation factor ρ (start ½, halved when r moves away)
+    ρ = 0.5
+    dprev = Inf
+    its = res.iterations
+    for _ = 1:maxouter
+        rnew = _gc_rfromc(res.c, ov)
+        d = maximum(abs, rnew .- rv)
+        d ≤ rtol && return _gc_withits(res, its, true)
+        d > dprev && (ρ /= 2)
+        dprev = d
+        rv = ρ .* rnew .+ (1 - ρ) .* rv
+        res = _gc_run_overlap(u, gi, G, sh, A, K, minim, ov, rv, lo, hi, mn, labels, Abar, maxiter)
+        its += res.iterations
+    end
+    return _gc_withits(res, its, false)
+end
+
+_gc_withits(r, its, conv) = OCSResult(r.c, r.K, r.cAc, r.Abar, r.gain, r.λ₀, r.λ, r.nsel,
+    r.groups, r.feasible, r.converged && conv, its, r.r)
+
+# The problem, solved for given w, κ0 (constraint c'Ac + 2c'w + κ0 ≤ K/s²,
+# reported as s² times that), with the minimum-contribution heuristic
+function _gc_run(u, gi, G, sh, A, K, minim, w, κ0, s, lo, hi, mn, labels, Abar, maxiter, rv)
+    s2 = s^2
+    p = _GcProblem(u, gi, G, sh, A, K / s2, minim, w, κ0)
     r = _gc_cmin(p, lo, hi, mn, labels, Abar, maxiter)
-    (r.feasible || minim || !any(>(0), mn)) && return r
-    # K unreachable with minimum contributions (or a fixed number per
-    # group): as for an unreachable K without them, the minimum-relationship
-    # selection by the same heuristic, flagged infeasible
-    q = _GcProblem(u, gi, G, sh, A, Inf, true, zeros(n), 0.0)
-    m = _gc_cmin(q, lo, hi, mn, labels, Abar, maxiter)
-    return OCSResult(m.c, K, m.cAc, Abar, m.gain, NaN, m.λ, m.nsel, labels, false,
-        m.converged, r.iterations + m.iterations)
+    if !(r.feasible || minim || !any(>(0), mn))
+        # K unreachable with minimum contributions (or a fixed number per
+        # group): as for an unreachable K without them, the minimum-
+        # relationship selection by the same heuristic, flagged infeasible
+        q = _GcProblem(u, gi, G, sh, A, Inf, true, w, κ0)
+        m = _gc_cmin(q, lo, hi, mn, labels, Abar, maxiter)
+        r = OCSResult(m.c, K / s2, m.cAc, Abar, m.gain, NaN, m.λ, m.nsel, labels, false,
+            m.converged, r.iterations + m.iterations, rv)
+    end
+    # multipliers on the reported scale: λ₀ of the constraint s² × (...) ≤ K;
+    # for a minimum-relationship solution (:minim, or K unreachable) the
+    # group multipliers are those of the objective s² × (...)
+    minsol = minim || isnan(r.λ₀)
+    λ₀ = minim ? r.λ₀ : r.λ₀ / s2
+    λ = minsol ? s2 .* r.λ : r.λ
+    return OCSResult(r.c, K, s2 * r.cAc, Abar, r.gain, λ₀, λ, r.nsel, labels,
+        r.feasible, r.converged, r.iterations, rv)
+end
+
+# Overlapping generations (Meuwissen and Sonesson 1998), with the
+# conventions of GENCONT-2 (inferred from its output). Classes are age ×
+# group; a class average is over all its animals, available or not, with
+# self-relationships excluded.
+#   P(j, g) = share(g) n_avail(j, g) / n_avail(g)   (available animals used equally)
+#   L = Σ j P(j, g),  r(i, g) = Σ_{j ≥ i} P(j, g) / L
+#   current Ā = P'ĀP (normalized by the total share), K as without overlap
+# The constraint is Eq. 7B: r_a² c'Ac + 2r_a c'AJr_b + r_b'Ā_bb r_b ≤ K, with
+# r_a = Σ_g r(1, g) (the new progeny) and b the classes (i, g), i < q, which
+# are age i + 1 after selection, weighted by r(i + 1, g).
+function _gc_overlap(A, gi, G, sh, age, av)
+    n = length(gi)
+    length(age) == n || throw(DimensionMismatch("age needs one value per candidate"))
+    all(a -> a isa Integer && a ≥ 1, age) || throw(ArgumentError("age classes must be integers ≥ 1"))
+    q = maximum(age)
+    cl = [(gi[i] - 1) * q + age[i] for i = 1:n]          # class index, age within group
+    nc = q * G
+    Q = zeros(n, nc)
+    for i = 1:n
+        Q[i, cl[i]] = 1.0
+    end
+    ncl = vec(sum(Q; dims = 1))
+    AQ = A * Q
+    S = Q' * AQ
+    diagsum = zeros(nc)
+    for i = 1:n
+        diagsum[cl[i]] += A[i, i]
+    end
+    Ab = zeros(nc, nc)
+    for k = 1:nc, l = 1:nc
+        (ncl[k] == 0 || ncl[l] == 0) && continue
+        Ab[k, l] = k == l ? (ncl[k] > 1 ? (S[k, k] - diagsum[k]) / (ncl[k] * (ncl[k] - 1)) : NaN) :
+                   S[k, l] / (ncl[k] * ncl[l])
+    end
+    navc = zeros(nc)
+    for i = 1:n
+        av[i] && (navc[cl[i]] += 1)
+    end
+    P = zeros(q, G)
+    for g = 1:G
+        na = sum(navc[(g-1)*q+1:g*q])
+        na > 0 || throw(ArgumentError("group $g has no available candidate"))
+        for j = 1:q
+            P[j, g] = sh[g] * navc[(g-1)*q+j] / na
+        end
+    end
+    tot = sum(sh)
+    Pn = P ./ tot
+    L = sum(j * Pn[j, g] for j = 1:q, g = 1:G)
+    r = [sum(Pn[j, g] for j = i:q) / L for i = 1:q, g = 1:G]
+    # classes that carry weight must have their averages defined
+    for k = 1:nc
+        if vec(Pn)[k] > 0 && ncl[k] < 2
+            throw(ArgumentError("age class $(mod1(k, q)) of group $((k - 1) ÷ q + 1) needs at least 2 animals"))
+        end
+    end
+    Abar = dot(vec(Pn), Ab, vec(Pn))
+    return (q = q, cl = cl, ncl = ncl, AQ = AQ, Ab = Ab, r = r, Abar = Abar, tot = tot, P = Pn)
+end
+
+# r from contributions c (Meuwissen and Sonesson 1998): P(j, g) the
+# contributions of class (j, g), L = Σ j P, r(i, g) = Σ_{j ≥ i} P(j, g) / L
+function _gc_rfromc(c, ov)
+    q = ov.q
+    G = size(ov.r, 2)
+    P = zeros(q, G)
+    for i in eachindex(c)
+        k = ov.cl[i]
+        P[mod1(k, q), (k - 1) ÷ q + 1] += c[i]
+    end
+    P ./= sum(P)
+    L = sum(j * P[j, g] for j = 1:q, g = 1:G)
+    return [sum(P[j, g] for j = i:q) / L for i = 1:q, g = 1:G]
+end
+
+function _gc_run_overlap(u, gi, G, sh, A, K, minim, ov, rv, lo, hi, mn, labels, Abar, maxiter)
+    q = ov.q
+    ra = sum(rv[1, :])
+    ra > 0 || throw(ArgumentError("the new progeny need a positive long-term contribution r(1, ⋅)"))
+    # b: classes (i, g), i = 1..q-1, weighted by r(i + 1, g)
+    wb = zeros(q * G)
+    for g = 1:G, i = 1:q-1
+        wb[(g-1)*q+i] = rv[i+1, g]
+    end
+    for k in findall(>(0), wb)
+        ov.ncl[k] ≥ 2 || throw(ArgumentError("age class $(mod1(k, q)) of group $((k - 1) ÷ q + 1) needs at least 2 animals"))
+    end
+    b = findall(>(0), wb)
+    w = isempty(b) ? zeros(length(u)) : (ov.AQ[:, b] * (wb[b] ./ ov.ncl[b])) ./ ra
+    κ0 = isempty(b) ? 0.0 : dot(wb[b], ov.Ab[b, b], wb[b]) / ra^2
+    # contributions sum to the total share; r refers to proportions of it
+    s = ra * 1 / ov.tot
+    return _gc_run(u, gi, G, sh, A, K, minim, w .* ov.tot, κ0 * ov.tot^2, s, lo, hi, mn,
+        labels, Abar, maxiter, rv)
 end
 
 # Minimum contributions (a selected candidate gets at least cmin; nsel
@@ -314,7 +505,7 @@ function _gc_result(p, s, labels, Abar, it)
     feas = s.feasible && (p.minim || cAc ≤ p.K + 1e-8 * max(1.0, abs(p.K))) &&
            all(g -> abs(sum(c[i] for i in eachindex(c) if p.gi[i] == g; init = 0.0) - p.sh[g]) ≤ 1e-9, 1:p.G)
     return OCSResult(c, p.K, cAc, Abar, dot(c, p.u), s.λ₀, s.λ, nsel, labels,
-        feas, s.converged, it)
+        feas, s.converged, it, zeros(0, p.G))
 end
 
 # A * t for a contribution vector with few non-zeros, plus w
