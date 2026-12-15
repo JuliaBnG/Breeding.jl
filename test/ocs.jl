@@ -214,3 +214,121 @@
         robust_ocs(u_ebv, Σ_rel; Ω = diag(Ω_pec), sex = sex_cand, λ = 1.0, κ = 0.5)
     @test length(w_d) == 8 && isfinite(obj_d) && merit_d > 0 && coanc_d > 0 && se_d > 0
 end
+
+@testset "Large-scale OCS with the options of GENCONT-2 (ocs)" begin
+    # a pedigree of 6 discrete generations of 120, parents from the previous one
+    rng = Xoshiro(2026)
+    nper = 120
+    sire, dam = zeros(Int, nper), zeros(Int, nper)
+    for g = 2:6, _ = 1:nper
+        prev = (g-2)*nper+1:(g-1)*nper
+        push!(sire, rand(rng, filter(isodd, collect(prev))[1:8]))
+        push!(dam, rand(rng, filter(iseven, collect(prev))[1:30]))
+    end
+    cand = collect(length(sire)-nper+1:length(sire))
+    A = nrm((sire = sire, dam = dam), cand)
+    u = randn(rng, nper)
+    sex = [isodd(i) ? 1 : 2 for i in cand]
+    m = sex .== 1
+
+    # KKT conditions and constraints of a solution
+    function kkt_ok(r, lo, hi; tol = 1e-8)
+        c = r.c
+        g = u .- 2r.λ₀ .* (A * c)
+        all(i -> c[i] ≥ lo[i] - 1e-12 && c[i] ≤ hi[i] + 1e-12, eachindex(c)) || return false
+        for i in eachindex(c)
+            gv = g[i] - r.λ[sex[i]]
+            hi[i] ≤ lo[i] + 1e-12 && continue        # fixed contribution
+            c[i] > lo[i] + 1e-10 && c[i] < hi[i] - 1e-10 && abs(gv) > tol && return false
+            c[i] ≤ lo[i] + 1e-10 && gv > tol && return false
+            c[i] ≥ hi[i] - 1e-10 && gv < -tol && return false
+        end
+        return true
+    end
+    nolo, nohi = zeros(nper), fill(Inf, nper)
+
+    # the current average relationship as GENCONT-2: ¼(Ā₁₁ + Ā₂₂ + 2Ā₁₂),
+    # within-sex means without self-relationships
+    off(B) = (sum(B) - tr(B)) / (size(B, 1) * (size(B, 1) - 1))
+    Ā = (off(A[m, m]) + off(A[.!m, .!m]) + 2sum(A[m, .!m]) / (count(m) * count(.!m))) / 4
+    r = ocs(u, sex, A; constraint = (:deltaF, 0.01))
+    @test r.Abar ≈ Ā
+    @test r.K ≈ Ā + 0.02 * (1 - Ā / 2)
+    @test r.feasible && r.converged
+    @test r.cAc ≈ r.K rtol = 1e-10
+    @test sum(r.c[m]) ≈ 0.5 && sum(r.c[.!m]) ≈ 0.5
+    @test kkt_ok(r, nolo, nohi)
+    @test r.gain ≈ dot(r.c, u)
+    @test r.nsel == [count(>(1e-12), r.c[m]), count(>(1e-12), r.c[.!m])]
+
+    # the same optimum as TM1997 for a given K
+    t = TM1997(u, m, A, r.K)
+    @test maximum(abs, r.c .- t) < 1e-9
+    @test ocs(u, sex, A; constraint = (:relat, r.K)).c ≈ r.c
+
+    # minimum relationship
+    rmin = ocs(u, sex, A; constraint = :minim)
+    @test rmin.cAc ≈ dot(Breeding._min_coancestry(m, A), A * Breeding._min_coancestry(m, A)) rtol = 1e-8
+    @test rmin.cAc < r.cAc
+
+    # K below the minimum: the minimum-relationship contributions, flagged
+    rinf = ocs(u, sex, A; constraint = (:relat, rmin.cAc * 0.9))
+    @test !rinf.feasible
+    @test rinf.c ≈ rmin.c atol = 1e-9
+
+    # K not binding: the best candidate of each sex
+    rbig = ocs(u, sex, A; constraint = (:relat, 10.0))
+    @test rbig.nsel == [1, 1]
+    @test rbig.c[argmax(ifelse.(m, u, -Inf))] ≈ 0.5
+
+    # maximum contributions: 5 % of a sex's offspring
+    rmax = ocs(u, sex, A; constraint = (:deltaF, 0.01), cmax = 0.05)
+    @test maximum(rmax.c) ≤ 0.025 + 1e-12
+    @test sum(rmax.c[m]) ≈ 0.5 && sum(rmax.c[.!m]) ≈ 0.5
+    @test kkt_ok(rmax, nolo, fill(0.025, nper))
+    @test rmax.gain ≤ r.gain + 1e-12
+
+    # minimum contributions: every selected candidate has at least 4 %
+    rmn = ocs(u, sex, A; constraint = (:deltaF, 0.01), cmin = 0.04)
+    sel = rmn.c .> 1e-12
+    @test all(rmn.c[sel] .≥ 0.02 - 1e-10)
+    @test rmn.cAc ≤ rmn.K * (1 + 1e-10)
+    @test sum(rmn.c[m]) ≈ 0.5 && sum(rmn.c[.!m]) ≈ 0.5
+
+    # fixed number of sires, each 1/10 of the offspring; dams optimized
+    rn = ocs(u, sex, A; constraint = (:deltaF, 0.02), nsel = (10, nothing))
+    @test rn.nsel[1] == 10
+    @test sum(rn.c[m]) ≈ 0.5 && sum(rn.c[.!m]) ≈ 0.5
+    @test rn.feasible && rn.cAc ≤ rn.K * (1 + 1e-10)
+    @test all(≈(0.05), rn.c[m .& (rn.c .> 1e-12)])
+
+    # a fixed number that cannot reach K: the minimum-relationship
+    # selection of that number, flagged
+    rni = ocs(u, sex, A; constraint = (:relat, rmin.cAc), nsel = (2, nothing))
+    @test !rni.feasible
+    @test rni.nsel[1] == 2 && all(≈(0.25), rni.c[m .& (rni.c .> 1e-12)])
+    @test sum(rni.c[m]) ≈ 0.5 && sum(rni.c[.!m]) ≈ 0.5
+
+    # previously allocated contributions and unavailable candidates
+    best = sortperm(u; rev = true)
+    cprev = zeros(nper)
+    cprev[best[1:2]] .= 0.1                       # 10 % of their sex's offspring
+    avail = trues(nper)
+    avail[best[3:4]] .= false
+    rp = ocs(u, sex, A; constraint = (:deltaF, 0.01), cprev = cprev, avail = avail)
+    @test all(rp.c[best[1:2]] .≥ 0.05 - 1e-12)
+    @test all(rp.c[best[3:4]] .== 0)
+    @test sum(rp.c[m]) ≈ 0.5 && sum(rp.c[.!m]) ≈ 0.5
+    @test kkt_ok(rp, cprev ./ 2, ifelse.(avail, Inf, cprev ./ 2))
+
+    # three groups with their own shares
+    grp = [i % 3 + 1 for i = 1:nper]
+    r3 = ocs(u, grp, A; constraint = (:deltaF, 0.02), share = (0.5, 0.3, 0.2))
+    @test [sum(r3.c[grp .== g]) for g = 1:3] ≈ [0.5, 0.3, 0.2]
+    @test r3.cAc ≈ r3.K rtol = 1e-10
+
+    @test_throws ArgumentError ocs(u, sex, A; constraint = (:foo, 1.0))
+    @test_throws DimensionMismatch ocs(u, sex[1:end-1], A)
+    @test_throws ArgumentError ocs(u, sex, A; cmax = 0.001)   # cannot reach ½
+    @test occursin("selected", sprint(show, r))
+end

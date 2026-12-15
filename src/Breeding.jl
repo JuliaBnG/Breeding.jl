@@ -34,8 +34,12 @@ pedigree and marker data.
   EBV (`ebv_partition`, `ebv_partition_mt`), and the reduced animal
   model (`ram_design`, `ram_backsolve`).
 - **Optimum contribution selection (OCS & ROCS)**: Meuwissen's (1997)
-  target-coancestry OCS (`TM1997`, `OC_fixsex2`) and Fogg et al.'s (2026)
-  robust optimal contribution selection (`rocs`, `robust_ocs`, `ROCSResult`).
+  target-coancestry OCS (`TM1997`, `OC_fixsex2`), large-scale OCS with the
+  options of GENCONT-2 (Dagnachew & Meuwissen 2016): ΔF, relationship or
+  minimum constraints, groups with their own shares, maximum and minimum
+  contributions, fixed numbers selected, previous contributions and
+  availability (`ocs`, `OCSResult`), and Fogg et al.'s (2026) robust
+  optimal contribution selection (`rocs`, `robust_ocs`, `ROCSResult`).
 """
 module Breeding
 
@@ -71,6 +75,6 @@ export joint_binary_quantitative, JointBinaryResult
 export mendelian_precision, ebv_partition, ebv_partition_mt, ram_design, ram_backsolve
 export SamplerChains, chain_summary, rhat, ess_bulk, ess_tail, mcse_mean, mcse_quantile
 export ELPDResult, waic, psis_loo, elpd_compare, ppc_pvalues
-export TM1997, OC_fixsex2, OCSContributions, feasible, rocs, robust_ocs, ROCSResult
+export TM1997, OC_fixsex2, OCSContributions, feasible, rocs, robust_ocs, ROCSResult, ocs, OCSResult
 
 end # module Breeding

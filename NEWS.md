@@ -1,5 +1,30 @@
 # Breeding.jl release notes
 
+## v0.8.0 (unreleased)
+
+### New
+
+- `ocs(u, group, A; …)` and `OCSResult`: large-scale optimum contribution
+  selection with the options of GENCONT-2 (Dagnachew and Meuwissen 2016),
+  reimplemented in Julia.
+  - Constraints: `(:deltaF, ΔF)`, `(:relat, K)` or `:minim`.
+  - Any number of groups (sexes, breeds, lines), each with its own share.
+  - Maximum and minimum contributions, a fixed number selected per group
+    (`nsel`), previous contributions (`cprev`) and availability (`avail`).
+  - Exact active-set solution of Meuwissen's (1997) closed form when there
+    are no minimum contributions; minimum contributions and `nsel` are met
+    heuristically, as in GENCONT-2.
+  - A `K` below the minimum attainable gives the minimum-relationship
+    contributions with `feasible = false`.
+- Validated against GENCONT-2 with 400, 2000 and 5000 candidates
+  (`validation/gencont2/validate.jl`): contributions agree to within 8e-4
+  (2e-4 with 2000 or more candidates) where GENCONT-2 converges; `ocs`
+  takes seconds where GENCONT-2 takes minutes to hours.
+
+### Breaking changes
+
+None.
+
 ## v0.7.8 (2026-12-08)
 
 ### New
