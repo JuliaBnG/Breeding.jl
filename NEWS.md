@@ -1,5 +1,37 @@
 # Breeding.jl release notes
 
+## v0.8.1 (unreleased)
+
+### New
+
+- `ocs(…; age)`: overlapping generations (Meuwissen and Sonesson 1998).
+  - `age` gives the age class of each candidate (1 the youngest). `A`
+    covers the animals of all age classes; with `avail`, only some of
+    them can be selected.
+  - The constraint is on the average relationship of the population
+    after selection, r′Ār (their Eq. 7B), with age × group classes.
+  - `r = :avail` (default) is GENCONT-2's `overlap yes`: the long-term
+    contributions r of the age classes are fixed by availability, each
+    available candidate used equally. The solution is the exact optimum.
+  - `r = :iterate` is Meuwissen and Sonesson's iteration of r from the
+    contributions, with a relaxation factor; `rtol` and `maxouter` control
+    it. A matrix of age classes × groups can also be given.
+  - These conventions of GENCONT-2 were inferred from its output: the
+    classes, the current average relationship, K and r. Its current
+    average relationship and K are reproduced exactly.
+- `OCSResult` has a new field `r`, the long-term contributions used, which
+  is empty without `age`.
+- Validated against GENCONT-2 with 3 age classes of 200 candidates: where
+  it converges, contributions agree to within 9e-3 and gains to within
+  0.0008. `ocs` meets K exactly and satisfies the KKT conditions of
+  Eq. 7B; GENCONT-2 ends slightly below K, with sums slightly above ½.
+  GENCONT-2's `minim` with overlap selected no animals.
+  `validation/gencont2/validate.jl overlap NPER Q` runs the comparison.
+
+### Breaking changes
+
+None.
+
 ## v0.8.0 (2026-12-15)
 
 ### New
