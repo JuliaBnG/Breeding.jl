@@ -158,9 +158,8 @@ function gibbs_threshold(
         throw(ArgumentError("y must take every value in 1:$m (counts $cnt)"))
     Xd = Matrix{Float64}(X)
     p = size(Xd, 2)
-    F = qr(Xd, ColumnNorm())
-    rank(F) == p || throw(ArgumentError("X must have full column rank"))
-    norm(ones(n) - Xd * (F \ ones(n))) <= 1e-8 * sqrt(n) ||
+    rank(Xd) == p || throw(ArgumentError("X must have full column rank"))
+    norm(ones(n) - Xd * (Xd \ ones(n))) <= 1e-8 * sqrt(n) ||
         throw(ArgumentError("the intercept must be in the column space of X (t₁ = 0 is fixed)"))
     threshold_sd > 0 || throw(ArgumentError("threshold_sd must be positive"))
 
