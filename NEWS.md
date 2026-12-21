@@ -1,5 +1,49 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### New
+
+- `gibbs_threshold(y, X, effects; …)`: Gibbs sampler for the probit
+  threshold model of a binary or ordered categorical trait.
+  - It uses data augmentation (Albert and Chib 1993; Sorensen et al. 1995):
+    liabilities are drawn from truncated normals. `(b, u)` are drawn
+    jointly by a sparse Cholesky factor whose symbolic analysis is done
+    once, and each `G0k` from its inverse Wishart.
+  - For three or more categories the thresholds are updated by the
+    Metropolis–Hastings step of Cowles (1996), with the liabilities integrated out.
+    The proposal sd is tuned during burn-in, and the acceptance rate after
+    burn-in is reported. `t[1] = 0` and the residual variance is 1.
+  - `νu` has no default and must be given with random effects; `Vu`
+    defaults to `νu·I`. With a flat prior on the fixed effects, the
+    posterior of a one-component σ²u is proper only if
+    νu > rank(X) + (categories − 2). The docstring and the manual explain
+    why; a one-component effect below the bound gets a warning.
+  - `nchains`, `keep`, `save_loglik` and `rng` work as in `gibbs`. A
+    multi-chain run is bitwise reproducible regardless of the number of
+    threads.
+  - Returns a `ThresholdGibbsResult`.
+- Tested against the exact posteriors of intercept-only binary and
+  three-category models, computed by quadrature. On a 550-record binary
+  animal model (prior ν = 12, S = 1, which gives a proper posterior there)
+  it agrees with MCMCglmm and an independent reference sampler. With σ²u
+  fixed, it agrees with MCMCglmm and GIBBSF90+ 3.27 on the fixed and
+  animal effects.
+
+### Fixed
+
+- `gibbs_mt` with missing records and `nchains > 1`: all chains imputed
+  into one shared matrix of records. On threads, a chain's residuals then
+  drifted from its own imputed records, so the draws were wrong, not just
+  irreproducible. In one test with 8 chains on 8 threads and 40% of trait
+  2 missing, R[2,2] was 1.2% high (z ≈ 2.3). Without threads, each chain
+  started from the previous chain's imputations. Each chain now imputes
+  into its own copy. A test checks that every chain of a multi-chain run
+  equals a single-chain run from its seed.
+- Checked: `gibbs` (all priors, `block_mean`, `save_loglik`, `ppc`),
+  `gibbs_mt`, `bayes_snp` (all methods) and `gibbs_threshold` give
+  bit-identical multi-chain output on 1, 4 and 8 threads.
+
 ## v0.8.1 (2026-12-15)
 
 ### New

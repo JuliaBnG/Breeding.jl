@@ -406,7 +406,7 @@ function gibbs_mt(
 )
     n, t = size(Y)
     miss = map(v -> ismissing(v) || (v isa AbstractFloat && isnan(v)), Y)
-    Yc = [miss[i, j] ? 0.0 : Float64(Y[i, j]) for i = 1:n, j = 1:t]
+    Y0 = [miss[i, j] ? 0.0 : Float64(Y[i, j]) for i = 1:n, j = 1:t]
     Xs, Zs = sparse(Matrix{Float64}(X)), SparseMatrixCSC{Float64,Int}(Z)
     K = Kinv isa SparseMatrixCSC ? SparseMatrixCSC{Float64,Int}(Kinv) : sparse(Kinv)
     p, q = size(X, 2), size(Z, 2)
@@ -422,6 +422,7 @@ function gibbs_mt(
         od(v) = estimate_variances ? _overdisperse(rng, v, chain) : v
         R, G = od(1.0) .* Matrix{Float64}(R0), od(1.0) .* Matrix{Float64}(G0)
         B, U = zeros(p, t), zeros(q, t)
+        Yc = copy(Y0)                                    # this chain's imputed records
         E = Yc - Xs * B - Zs * U                         # residuals (updated in place)
         xx = vec(sum(abs2, Xs; dims = 1))
         zz = vec(sum(abs2, Zs; dims = 1))

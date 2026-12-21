@@ -66,7 +66,7 @@ export RandomEffect, MME, MMEOperator, mme, solve_mme, solutions, lhs_inverse, p
 export jacobi, gauss_seidel, pcg, AnimalModelIOD, rhs
 export covariance_function, henderson3, sire_contrasts, fit_mean_squares, reml, REMLResult
 export ResidualStructure, Homogeneous, HetClasses, MultiTrait
-export gibbs_sweep!, gibbs, gibbs_mt, GibbsResult
+export gibbs_sweep!, gibbs, gibbs_mt, GibbsResult, gibbs_threshold, ThresholdGibbsResult
 export center_genotypes, snp_from_gblup, gblup_index, base_allele_frequencies, pseudo_snps
 export zpz!, zpz_hap!
 export bayes_snp, BayesResult, PackedGenotypes
