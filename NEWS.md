@@ -18,7 +18,7 @@
     defaults to `νu·I`. With a flat prior on the fixed effects, the
     posterior of a one-component σ²u is proper only if
     νu > rank(X) + (categories − 2). The docstring and the manual explain
-    why.
+    why; a one-component effect below the bound gets a warning.
   - `nchains`, `keep`, `save_loglik` and `rng` work as in `gibbs`. A
     multi-chain run is bitwise reproducible regardless of the number of
     threads.

@@ -105,6 +105,8 @@ the posterior of ``\\sigma^2_u`` is proper only if ``\\nu_u > p + m - 2``. It
 has a finite mean only if ``\\nu_u > p + m``, and a finite variance only if
 ``\\nu_u > p + m + 2``. This bound was checked numerically for binary traits;
 the corresponding bound for multi-component effects is not established.
+A one-component effect with ``\\nu_u \\le p + m - 2`` gets a warning
+(unless `estimate_variances = false`).
 With one binary record per animal the data say little about
 ``\\sigma^2_u``, so a prior strong enough for propriety also has a large
 influence. State the prior, and vary it, when reporting results.
@@ -188,6 +190,16 @@ function gibbs_threshold(
           [Matrix{Float64}(V) for V in Vu]
     length(νuv) == length(Vuv) == length(effects) ||
         throw(ArgumentError("νu and Vu need one entry per random effect"))
+    if estimate_variances                  # propriety bound, one-component effects
+        νmin = p + m - 2
+        for k in eachindex(effects)
+            ms[k] == 1 && νuv[k] <= νmin && @warn(
+                "gibbs_threshold: effect $k$(isempty(effects[k].name) ? "" : " ($(effects[k].name))") has νu = $(νuv[k]) ≤ rank(X) + " *
+                "categories - 2 = $νmin; with the flat prior on b the posterior of its variance is improper " *
+                "and the draws describe only where the chains stay. Use νu > $νmin (> $(νmin + 2) " *
+                "for a finite posterior mean).")
+        end
+    end
     Kis = [SparseMatrixCSC{Float64,Int}(r.Kinv isa SparseMatrixCSC ? r.Kinv : sparse(r.Kinv)) for r in effects]
     blocks = UnitRange{Int}[]
     o = p

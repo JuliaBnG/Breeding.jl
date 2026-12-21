@@ -126,7 +126,7 @@ So for a one-component effect the posterior is proper only if
 ``\nu_u > p + m - 2``. It has a finite mean only if ``\nu_u > p + m``, and a
 finite variance only if ``\nu_u > p + m + 2``. In the example above, ``p = 6``
 and ``m = 2``, so ``\nu = 12`` gives a proper posterior with finite mean and
-variance; ``\nu = 4`` would not. With one binary record per animal the
+variance; ``\nu = 4`` would not, and would give a warning. With one binary record per animal the
 records say little about ``\sigma^2_u``, so such a prior also has a large
 influence. State it, and vary it, when reporting results.
 

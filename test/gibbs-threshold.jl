@@ -91,6 +91,10 @@
         end
         # νu is required with random effects
         @test_throws ArgumentError gibbs_threshold(y, X, [e]; niter = 10, burnin = 2)
+        # warning when the posterior is improper: p = 2, 3 categories, so νu must exceed 3
+        @test_logs (:warn, r"improper") gibbs_threshold(y, X, [e]; νu = [3.0], niter = 10, burnin = 2)
+        @test_logs gibbs_threshold(y, X, [e]; νu = [3.5], niter = 10, burnin = 2)
+        @test_logs gibbs_threshold(y, X, [e]; νu = [3.0], estimate_variances = false, niter = 10, burnin = 2)
     end
 
     @testset "argument checks" begin
