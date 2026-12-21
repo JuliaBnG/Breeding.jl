@@ -107,6 +107,8 @@ PackedGenotypes
 threshold_model
 ThresholdResult
 category_probabilities
+gibbs_threshold
+ThresholdGibbsResult
 joint_binary_quantitative
 JointBinaryResult
 ```

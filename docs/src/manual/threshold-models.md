@@ -6,7 +6,9 @@ measurements.
 
 `Breeding.jl` implements the liability threshold model (Wright, 1934;
 Gianola and Foulley, 1983), solved for the posterior mode by Fisher
-scoring, and the joint analysis of a continuous and a binary trait.
+scoring, the joint analysis of a continuous and a binary trait, and a
+Gibbs sampler that gives the full posterior of the liability-scale
+variances.
 
 ---
 
@@ -89,3 +91,42 @@ across both scales.
 # d_binary = 1 for the category with probability Φ(μ), e.g. difficult calving
 res_joint = joint_binary_quantitative(y_quant, d_binary, X1, Z1, X2, Z2, ainv(ped), G_cov, σ²e1, r12)
 ```
+
+## Bayesian Analysis by Gibbs Sampling
+
+The posterior-mode solution conditions on the variance components.
+[`gibbs_threshold`](@ref) samples them instead, by data augmentation
+(Albert and Chib, 1993; Sorensen et al., 1995): each round draws the
+liabilities from normals truncated to the observed categories, then
+treats them as a Gaussian trait with residual variance 1. The location
+parameters ``(b, u)`` are drawn jointly from their full conditional by a
+sparse Cholesky factor of the mixed-model coefficient matrix, and each
+``G_{0k}`` from its inverse Wishart. For three or more categories the
+free thresholds ``t_2, …, t_{m-1}`` are updated by the Metropolis–Hastings
+step of Cowles (1996), with the liabilities integrated out; ``t_1 = 0``.
+
+```julia
+# y: categories 1..m (or Bool); X: full rank, intercept in its column space
+a = RandomEffect(Z, ainv(ped), 1.0)               # animal effect, starting σ²u = 1
+r = gibbs_threshold(y, X, [a]; νu = [4.0], Vu = [fill(4.0, 1, 1)],
+                    niter = 110_000, burnin = 10_000, thin = 10, nchains = 4)
+chain_summary(r.chains)                           # G0[1][1,1], t[k]: mean, R̂, ESS
+```
+
+The prior ``G_{0k} \sim IW(\nu_{uk}, V_{uk})`` is the same as in
+[`gibbs`](@ref); for one component it is a scaled inverse χ² with
+``\nu = \nu_u`` and scale ``S = V_u/\nu_u``, MCMCglmm's
+`G = list(V = S, nu = ν)`. The posterior of a liability-scale variance
+under a flat prior is improper for a binary trait, so the default is
+proper (``\nu_u = m + 3``, ``V_u = \nu_u I``) and should be stated, and
+varied, when results are reported.
+
+Mixing is slower than for a Gaussian trait, because the liabilities and
+``u`` are highly correlated when the variance is large; check
+`ess_bulk` and `rhat` of `G0[k][i,j]`, and run several chains
+(`nchains`, on threads when Julia has them).
+
+On a 550-record binary animal model with 600 animals in the pedigree,
+4 chains of 110 000 rounds (prior ``\nu = 4``, ``S = 1``) took about
+2 min on 4 threads.
+
