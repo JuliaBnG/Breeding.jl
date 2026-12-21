@@ -122,6 +122,17 @@
         niter = 300, burnin = 100, save_loglik = true, rng = Xoshiro(7))
     @test size(rm.chains.loglik) == (200, 1, n - 2)
     @test all(isfinite, rm.chains.loglik)
+    # chains do not share imputed records: each chain of a multi-chain run (on
+    # threads when available) equals a single-chain run from its own seed (fixed
+    # variances, so no overdispersed start)
+    kw = (R0 = [1.0 0.3; 0.3 1.0], G0 = [0.5 0.2; 0.2 0.5], niter = 200, burnin = 0,
+        estimate_variances = false, keep = [1, 2, 3])
+    mc = gibbs_mt(Y, X, Z, Ki; nchains = 3, rng = Xoshiro(8), kw...)
+    seeds = rand(Xoshiro(8), UInt64, 3)
+    for c in 1:3
+        sc = gibbs_mt(Y, X, Z, Ki; nchains = 1, rng = Xoshiro(seeds[c]), kw...)
+        @test mc.chains.draws[:, c, :] == sc.chains.draws[:, 1, :]
+    end
 
     # argument checks
     @test_throws ArgumentError gibbs(yq, X1, eff; σ²e = 1.0, niter = 10, burnin = 2, prior = :half_t)
