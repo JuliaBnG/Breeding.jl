@@ -14,16 +14,21 @@
     Metropolis–Hastings step of Cowles (1996), with the liabilities integrated out.
     The proposal sd is tuned during burn-in, and the acceptance rate after
     burn-in is reported. `t[1] = 0` and the residual variance is 1.
-  - The default prior is proper, `νu = m + 3` and `Vu = νu·I` (scale I on
-    the liability scale). A flat prior gives an improper posterior.
+  - `νu` has no default and must be given with random effects; `Vu`
+    defaults to `νu·I`. With a flat prior on the fixed effects, the
+    posterior of a one-component σ²u is proper only if
+    νu > rank(X) + (categories − 2). The docstring and the manual explain
+    why.
   - `nchains`, `keep`, `save_loglik` and `rng` work as in `gibbs`. A
     multi-chain run is bitwise reproducible regardless of the number of
     threads.
   - Returns a `ThresholdGibbsResult`.
 - Tested against the exact posteriors of intercept-only binary and
   three-category models, computed by quadrature. On a 550-record binary
-  animal model it agrees with MCMCglmm and an independent reference
-  sampler. GIBBSF90+ 3.27 underestimates σ²u by about 25% on the same data.
+  animal model (prior ν = 12, S = 1, which gives a proper posterior there)
+  it agrees with MCMCglmm and an independent reference sampler. With σ²u
+  fixed, it agrees with MCMCglmm and GIBBSF90+ 3.27 on the fixed and
+  animal effects.
 
 ### Fixed
 

@@ -71,7 +71,7 @@ function _nzpos(M::SparseMatrixCSC, T::SparseMatrixCSC)
 end
 
 """
-    gibbs_threshold(y, X, effects; νu = nothing, Vu = nothing, t0 = nothing,
+    gibbs_threshold(y, X, effects; νu, Vu = nothing, t0 = nothing,
                     niter = 20_000, burnin = 5_000, thin = 5,
                     estimate_variances = true, nchains = 1, keep = Int[],
                     threshold_sd = 0.1, save_loglik = false,
@@ -92,11 +92,22 @@ Priors: flat on `b`; ``G_{0k} \\sim IW(\\nu_{uk}, V_{uk})``, so that
 [`gibbs`](@ref); for one component this is
 ``\\sigma^2_u \\sim (u'K^{-1}u + V_u)/\\chi^2_{q + \\nu_u}``, i.e. the scaled
 inverse χ² prior with `ν = νu` and scale `S = Vu/νu` (MCMCglmm's
-`G = list(V = S, nu = ν)`). The defaults are `νu = m + 3` and
-`Vu = νu·I` for an `m`-component effect (scale ``S = I`` on the liability
-scale); a flat prior on ``\\sigma^2_u`` makes the posterior of a probit
-model improper, and the uniform defaults of [`gibbs`](@ref) are not
-offered.
+`G = list(V = S, nu = ν)`). `νu` (one value per effect) has no default
+and must be given whenever `effects` is not empty; `Vu` defaults to
+`νu·I` (scale ``S = I`` on the liability scale).
+
+The posterior of a liability-scale variance is improper unless the prior
+is strong enough. With the flat prior on `b`, scaling ``b``, ``u`` and the
+free thresholds by ``\\sigma_u`` shows that the integrated likelihood grows
+like ``(\\sigma^2_u)^{(p + m - 2)/2}`` as ``\\sigma^2_u \\to \\infty``
+(``p`` = rank of `X`, ``m`` categories). So for a one-component effect,
+the posterior of ``\\sigma^2_u`` is proper only if ``\\nu_u > p + m - 2``. It
+has a finite mean only if ``\\nu_u > p + m``, and a finite variance only if
+``\\nu_u > p + m + 2``. This bound was checked numerically for binary traits;
+the corresponding bound for multi-component effects is not established.
+With one binary record per animal the data say little about
+``\\sigma^2_u``, so a prior strong enough for propriety also has a large
+influence. State the prior, and vary it, when reporting results.
 
 Each round
 1. updates the thresholds `t[2:m-1]` and the liabilities jointly (for
@@ -132,7 +143,7 @@ function gibbs_threshold(
     y::AbstractVector,
     X::AbstractMatrix,
     effects::AbstractVector{<:RandomEffect};
-    νu = nothing,
+    νu = nothing,                     # required when effects is not empty
     Vu = nothing,
     t0 = nothing,
     niter::Integer = 20_000,
@@ -169,7 +180,10 @@ function gibbs_threshold(
         throw(ArgumentError("keep must hold indices into the $nx location parameters"))
     ms = [ncomponents(r) for r in effects]
     qs = [nlevels(r) for r in effects]
-    νuv = νu === nothing ? [mk + 3.0 for mk in ms] : Float64.(νu)
+    νu === nothing && !isempty(effects) && throw(ArgumentError(
+        "gibbs_threshold needs νu (one per random effect): with a flat prior on b the posterior of " *
+        "σ²u is proper only if νu > rank(X) + (number of categories) - 2; see the docstring"))
+    νuv = νu === nothing ? Float64[] : Float64.(νu)
     Vuv = Vu === nothing ? [νuv[k] * Matrix(1.0I, ms[k], ms[k]) for k in eachindex(ms)] :
           [Matrix{Float64}(V) for V in Vu]
     length(νuv) == length(Vuv) == length(effects) ||

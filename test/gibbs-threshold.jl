@@ -59,7 +59,7 @@
         X = hcat(ones(n), sex .== 2)
         Z = sparse(1:n, grp, 1.0, n, q)
         e = RandomEffect(Z, sparse(1.0I, q, q), 1.0)
-        r = gibbs_threshold(y, X, [e]; niter = 3_000, burnin = 1_000, thin = 2, nchains = 2,
+        r = gibbs_threshold(y, X, [e]; νu = [6.0], niter = 3_000, burnin = 1_000, thin = 2, nchains = 2,
             keep = [1, 2], save_loglik = true, rng = Xoshiro(3))
         s = chain_summary(r.chains)
         @test s.parameter == ["t[2]", "G0[1][1,1]", "x[1]", "x[2]"]
@@ -72,23 +72,25 @@
         @test abs(r.x[2] - 0.3) < 0.15
         @test isfinite(waic(r.chains).elpd)
         # fixed variances: G0 stays at its starting value
-        f = gibbs_threshold(y, X, [e]; niter = 300, burnin = 100, estimate_variances = false,
+        f = gibbs_threshold(y, X, [e]; νu = [6.0], niter = 300, burnin = 100, estimate_variances = false,
             rng = Xoshiro(4))
         @test f.G0[1][1, 1] == 1.0
         # seeded single chain is reproducible
-        a1 = gibbs_threshold(y, X, [e]; niter = 200, burnin = 50, rng = Xoshiro(5))
-        a2 = gibbs_threshold(y, X, [e]; niter = 200, burnin = 50, rng = Xoshiro(5))
+        a1 = gibbs_threshold(y, X, [e]; νu = [6.0], niter = 200, burnin = 50, rng = Xoshiro(5))
+        a2 = gibbs_threshold(y, X, [e]; νu = [6.0], niter = 200, burnin = 50, rng = Xoshiro(5))
         @test a1.samples == a2.samples
         # chains do not interfere: each chain of a multi-chain run (on threads when
         # available) equals a single-chain run from its own seed (fixed variances,
         # so no overdispersed start)
-        kw = (niter = 300, burnin = 0, thin = 1, estimate_variances = false, keep = [1, 2])
+        kw = (νu = [6.0], niter = 300, burnin = 0, thin = 1, estimate_variances = false, keep = [1, 2])
         mc = gibbs_threshold(y, X, [e]; nchains = 3, rng = Xoshiro(6), kw...)
         seeds = rand(Xoshiro(6), UInt64, 3)
         for c in 2:3
             sc = gibbs_threshold(y, X, [e]; nchains = 1, rng = Xoshiro(seeds[c]), kw...)
             @test mc.chains.draws[:, c, :] == sc.chains.draws[:, 1, :]
         end
+        # νu is required with random effects
+        @test_throws ArgumentError gibbs_threshold(y, X, [e]; niter = 10, burnin = 2)
     end
 
     @testset "argument checks" begin
