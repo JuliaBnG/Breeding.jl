@@ -1,5 +1,24 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### New
+
+- Spatial AR1 × AR1 models for field trials (roadmap TODO-B4):
+  - `AR1xAR1(nrow, ncol, ρrow, ρcol)`, the sparse inverse correlation
+    matrix of a field of cells, usable as `Kinv` of a `RandomEffect`;
+    `ar1_inv(n, ρ)`; and `grid_incidence(row, col)`.
+  - `reml` estimates the row and column correlations together with the
+    variances, by AI-REML with exact derivatives (`atanh ρ` with
+    `param = :cholesky`); they are returned in the new field
+    `REMLResult.ρ` and follow the covariances in `AIinv` and `history`.
+    `fix` can hold either correlation, and `method = :em` keeps them at
+    their starting values.
+  - Tested against the dense likelihood, gradient and average
+    information. On the 20 × 25 field trial of the benchmark project
+    the estimates agree with sommer 4.5.32 to 1e-9 and with Echidna 2.17
+    to 2e-6.
+
 ## v0.8.2 (2026-12-21)
 
 ### New

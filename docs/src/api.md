@@ -52,6 +52,7 @@ mt_blocks
 mt_stack
 mt_rinv
 associate_incidence
+grid_incidence
 mtpblup
 ```
 
@@ -64,6 +65,8 @@ ResidualStructure
 Homogeneous
 HetClasses
 MultiTrait
+AR1xAR1
+ar1_inv
 gibbs
 gibbs_mt
 gibbs_sweep!

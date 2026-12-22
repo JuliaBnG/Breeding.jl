@@ -1,6 +1,7 @@
 include("simple-mt-blup.jl")
 include("design.jl")
 include("mme.jl")
+include("spatial.jl")
 include("solvers.jl")
 include("mme-operator.jl")
 include("iod.jl")
