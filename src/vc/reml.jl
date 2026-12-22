@@ -172,12 +172,16 @@ Output of [`reml`](@ref), all at the returned estimates:
   constants, as in WOMBAT);
 - `AIinv`: the inverse of the average-information matrix on the
   covariance scale (approximate sampling covariances); parameter order:
-  `residual`, then the lower triangle of each `G0`, by columns;
+  `residual`, then the lower triangle of each `G0`, by columns, then
+  `ρ`;
 - `history`: parameters per iterate (one column each, starting with the
   initial values), `logLs`: their log-likelihoods;
 - `iterations`, and the mixed-model `solutions`;
 - `steps`: for every iterate, the fraction of the AI step taken (1 for
-  a full step, ``2^{-h}`` after ``h`` halvings), or 0 for an EM step.
+  a full step, ``2^{-h}`` after ``h`` halvings), or 0 for an EM step;
+- `ρ`: the correlations `(ρrow, ρcol)` of every random effect with an
+  [`AR1xAR1`](@ref) `Kinv`, in the order of the effects (empty if
+  none). They follow the covariances in `AIinv` and `history`.
 """
 struct REMLResult
     σ²e::Float64
@@ -191,6 +195,7 @@ struct REMLResult
     residual::Vector{Float64}
     steps::Vector{Float64}
     R0::Vector{Matrix{Float64}}
+    ρ::Vector{Float64}
 end
 
 # ---- parameters ------------------------------------------------------
@@ -218,7 +223,12 @@ function _unpack(θ, dims)
     mats
 end
 
-_valid(θ, dims) = all(M -> isposdef(Symmetric(M)), _unpack(θ, dims))
+# number of covariance parameters; any further elements of θ are the
+# correlations (ρ_row, ρ_col) of the AR1xAR1 effects, |ρ| < 1
+_ncov(dims) = sum(m * (m + 1) ÷ 2 for m in dims; init = 0)
+
+_valid(θ, dims) = all(M -> isposdef(Symmetric(M)), _unpack(θ, dims)) &&
+                  all(x -> abs(x) < 1, @view θ[_ncov(dims)+1:end])
 
 function _to_phi(θ, dims, logv)
     φ = Float64[]
@@ -230,7 +240,7 @@ function _to_phi(θ, dims, logv)
             append!(φ, [i == j ? log(L[i, i]) : L[i, j] for (i, j) in _vech(size(M, 1))])
         end
     end
-    φ
+    append!(φ, atanh.(θ[_ncov(dims)+1:end]))          # correlations: ρ = tanh φ
 end
 
 function _from_phi(φ, dims, logv)
@@ -249,7 +259,7 @@ function _from_phi(φ, dims, logv)
             append!(θ, [G[i, j] for (i, j) in _vech(m)])
         end
     end
-    θ
+    append!(θ, tanh.(φ[k+1:end]))
 end
 
 # keep every Cholesky pivot at least `rel` times the largest one of its
@@ -266,6 +276,7 @@ function _floor_phi!(φ, dims, logv; rel = 1e-4)
         end
         k += length(pr)
     end
+    φ[k+1:end] .= clamp.(φ[k+1:end], -9.0, 9.0)       # |ρ| ≤ tanh 9 ≈ 1 - 3e-8
     φ
 end
 
@@ -289,6 +300,8 @@ function _jacobian(θ, dims, logv)
         end
         push!(blocks, J)
     end
+    ρ = θ[_ncov(dims)+1:end]
+    isempty(ρ) || push!(blocks, Matrix(Diagonal(1 .- ρ .^ 2)))
     cat(blocks...; dims = (1, 2))
 end
 
@@ -309,6 +322,9 @@ y = Xb + \\sum_k Z_k u_k + e, \\quad \\operatorname{var}(u_k) = G_{0k} \\otimes 
 where each [`RandomEffect`](@ref) in `effects` supplies ``Z_k``,
 ``K_k^{-1}`` and the starting ``G_{0k}`` (so correlated direct–maternal
 effects or random-regression covariance matrices are estimated too).
+If ``K_k^{-1}`` is an [`AR1xAR1`](@ref), its row and column correlations
+are estimated as well (spatial analyses of field trials), starting from
+the values it holds.
 The residual structure is given either as `σ²e` (starting value of a
 homogeneous variance) or as `residual`, a [`Homogeneous`](@ref),
 [`HetClasses`](@ref) or [`MultiTrait`](@ref) with starting values.
@@ -355,9 +371,10 @@ constraints and taken only if it does not decrease the log-likelihood.
 
 `param` (AI only): `:natural` takes AI steps on the covariances
 themselves (steps leaving the parameter space are halved);
-`:cholesky` on log residual variances (single-trait structures) and
-the Cholesky factors of all other covariance matrices with
-log-transformed diagonals, which keeps every iterate positive definite.
+`:cholesky` on log residual variances (single-trait structures), the
+Cholesky factors of all other covariance matrices with log-transformed
+diagonals, and ``\\operatorname{atanh}\\rho`` for AR1 correlations,
+which keeps every iterate in the parameter space.
 The average information is computed on the covariance scale and
 transformed with the Jacobian (as in WOMBAT). With `:cholesky`, no
 element of a step may exceed `maxstep` (the step is scaled down), and
@@ -417,7 +434,8 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     neq = length(store.keepcol)
     p = neq - sum(size(r.Z, 2) for r in effects; init = 0)
     be = backend == :auto ? (neq > 2000 ? :sparse : :dense) : backend
-    θ = _pars([Rm; G0])
+    sk = [k for (k, r) in enumerate(effects) if r.Kinv isa AR1xAR1]   # spatial effects
+    θ = [_pars([Rm; G0]); reduce(vcat, [[r.Kinv.ρrow, r.Kinv.ρcol] for r in effects[sk]]; init = Float64[])]
     K = _constraints(length(θ), fix, equal)
     if K !== nothing
         param == :natural && method == :ai ||
@@ -427,7 +445,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
         end
     end
     cons = (; K, fix, equal)
-    ctx = (; yv, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons)
+    ctx = (; yv, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk)
 
     ev = _reml_eval(ctx, θ; full = true)
     hist = [θ]
@@ -435,7 +453,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     steps = Float64[]
     it = 0
     while it < maxiter
-        θn, λ = method == :em ? (_pars([ev.em_R; ev.em_G]), 0.0) :
+        θn, λ = method == :em ? (_em_pars(ev, θ, dims), 0.0) :
                 _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
         evn = _reml_eval(ctx, θn; full = true)
         conv = maximum(abs, θn - θ) < tol * max(1, maximum(abs, θ)) ||
@@ -453,8 +471,11 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     nθR = sum(d * (d + 1) ÷ 2 for d in dims[1:nR])
     AIinv = K === nothing ? inv(ev.AI) : K * (Symmetric(K' * ev.AI * K) \ K')
     REMLResult(hom ? R[1][1, 1] : NaN, mats[nR+1:end], ev.logL, AIinv, reduce(hcat, hist), logLs, it,
-               ev.x, θ[1:nθR], steps, R)
+               ev.x, θ[1:nθR], steps, R, θ[_ncov(dims)+1:end])
 end
+
+# EM update of the covariances; correlations are kept (an ECM step)
+_em_pars(ev, θ, dims) = [_pars([ev.em_R; ev.em_G]); θ[_ncov(dims)+1:end]]
 
 # θ = θ₀ + Kβ: one column of K per free parameter and per set in `equal`
 function _constraints(np, fix, equal)
@@ -535,7 +556,7 @@ function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
         ok(c) && _reml_eval(ctx, c; full = false).logL ≥ ev.logL && return c, λ
         λ /= 2
     end
-    em = _pars([ev.em_R; ev.em_G])
+    em = _em_pars(ev, θ, dims)
     K === nothing && return em, 0.0
     em = _project(em, θ, ctx.cons)
     _valid(em, dims) && _reml_eval(ctx, em; full = false).logL ≥ ev.logL ? (em, 0.0) : (θ, 0.0)
@@ -606,7 +627,7 @@ function _setup(yv, X, W, effects, blocks, zero)
     K = SparseMatrixCSC{Float64,Int}[]
     for r in effects
         push!(off, o)
-        push!(K, r.Kinv isa SparseMatrixCSC ? r.Kinv : sparse(Matrix(r.Kinv)))
+        push!(K, r.Kinv isa SparseMatrixCSC ? r.Kinv : r.Kinv isa AR1xAR1 ? r.Kinv.M : sparse(Matrix(r.Kinv)))
         o += size(r.Z, 2)
     end
     # pattern of C
@@ -643,8 +664,9 @@ function _setup(yv, X, W, effects, blocks, zero)
      state = _SparseState(nothing, nothing, nothing, Int[]))
 end
 
-# C at the residual inverses Q (per block) and G0
-function _fill_C(st, Q, G0)
+# C at the residual inverses Q (per block), G0 and the values Kv[k] of
+# every K_k⁻¹ on its pattern
+function _fill_C(st, Q, G0, Kv)
     S = st.S
     nz = zeros(nnz(S))
     for (i, (ib, a, b)) in enumerate(st.Mkey)
@@ -657,7 +679,7 @@ function _fill_C(st, Q, G0)
     end
     for k in eachindex(st.K)
         Gi = inv(Symmetric(G0[k]))
-        v = nonzeros(st.K[k])
+        v = Kv[k]
         for a in axes(Gi, 1), b in axes(Gi, 2)
             g = Gi[a, b]
             pos = st.posK[k][a, b]
@@ -716,10 +738,26 @@ end
 # log-likelihood at θ; with `full`, also gradient, AI matrix (covariance
 # scale), EM updates and solutions
 function _reml_eval(ctx, θ; full::Bool)
-    (; yv, W, effects, blocks, nR, dims, logK, hom, p, be, store) = ctx
+    (; yv, W, effects, blocks, nR, dims, hom, p, be, store, sk) = ctx
+    _valid(θ, dims) || return (logL = -Inf,)
     mats = _unpack(θ, dims)
-    all(M -> isposdef(Symmetric(M)), mats) || return (logL = -Inf,)
     R, G0 = mats[1:nR], mats[nR+1:end]
+    # K_k⁻¹ (values on its pattern), K_k⁻¹ as a matrix, and log|K_k|;
+    # AR1xAR1 effects at the current correlations
+    ρ = θ[_ncov(dims)+1:end]
+    Kv = [nonzeros(Kk) for Kk in store.K]
+    Km = Any[r.Kinv for r in effects]
+    logK = copy(ctx.logK)
+    sp = Dict{Int,Any}()
+    for (j, k) in enumerate(sk)
+        r = effects[k].Kinv
+        ρr, ρc = ρ[2j-1], ρ[2j]
+        pa = _ar1xar1_parts(r.nrow, r.ncol, ρr, ρc)
+        Kv[k] = nonzeros(pa.M)
+        Km[k] = pa.M
+        logK[k] = _ar1xar1_logdet(r.nrow, r.ncol, ρr, ρc)
+        sp[k] = (; pa..., ρr, ρc, nr = r.nrow, nc = r.ncol)
+    end
     n = length(yv)
     Q = [Matrix(inv(Symmetric(R[b.c][b.P, b.P]))) for b in blocks]
     ldR = sum(size(b.rows, 2) * logdet(Symmetric(R[b.c][b.P, b.P])) for b in blocks)
@@ -727,7 +765,7 @@ function _reml_eval(ctx, θ; full::Bool)
     Rinv = SparseMatrixCSC(n, n, Rp.colptr, Rp.rowval, reduce(vcat, vec.(Q))[store.Rslot])
     ry = Rinv * yv
     rhs = store.Wk' * ry
-    C = _fill_C(store, Q, G0)
+    C = _fill_C(store, Q, G0, Kv)
     if be == :sparse
         F = _sparse_factor!(store, C)
         issuccess(F) || return (logL = -Inf,)
@@ -759,7 +797,7 @@ function _reml_eval(ctx, θ; full::Bool)
         v = _dotpos(Ev, store.posM[i], nonzeros(store.M[i]))
         T[ib][a, b] = T[ib][b, a] = a == b ? v : v / 2
     end
-    Ts = [[_dotpos(Ev, store.posK[k][a, b], nonzeros(store.K[k]))
+    Ts = [[_dotpos(Ev, store.posK[k][a, b], Kv[k])
            for a in 1:ncomponents(r), b in 1:ncomponents(r)] for (k, r) in enumerate(effects)]
     # residual parameters: per block, Σ_g r_g r_g′ (r = R⁻¹ê) and Σ_g ê_g ê_g′
     re = Rinv * e
@@ -817,7 +855,7 @@ function _reml_eval(ctx, θ; full::Bool)
         U = reshape(x[blocksU[k]], q, mk)
         Gi = inv(Symmetric(G0[k]))
         Tk = Ts[k]
-        S = U' * (r.Kinv * U)                     # Û'K⁻¹Û
+        S = U' * (Km[k] * U)                      # Û'K⁻¹Û
         push!(em_G, (S + Tk) ./ q)
         for (i, j) in _vech(mk)
             D = zeros(mk, mk)
@@ -826,6 +864,30 @@ function _reml_eval(ctx, θ; full::Bool)
             quad = tr(Gi * D * Gi * S)
             push!(grad, -0.5 * (trP - quad))
             push!(fs, r.Z * vec(U * (D * Gi)'))
+        end
+    end
+    # correlations of AR1xAR1 effects: with ∂G⁻¹ = G₀⁻¹ ⊗ ∂K⁻¹,
+    # ∂logL = -½[tr(C^{uu}∂G⁻¹) - m tr(K∂K⁻¹) + û'∂G⁻¹û], and the working
+    # variate Z(∂G)G⁻¹û = -Z vec((K∂K⁻¹)U)
+    for k in sk
+        r = effects[k]
+        q, mk = nlevels(r), ncomponents(r)
+        U = reshape(x[blocksU[k]], q, mk)
+        Gi = inv(Symmetric(G0[k]))
+        s = sp[k]
+        for (dK, ρk, nn, no, byrow) in ((s.dr, s.ρr, s.nr, s.nc, true), (s.dc, s.ρc, s.nc, s.nr, false))
+            dv = nonzeros(dK)
+            trC = sum(Gi[a, b] * _dotpos(Ev, store.posK[k][a, b], dv) for a in 1:mk, b in 1:mk)
+            trK = no * (nn - 1) * 2ρk / (1 - ρk^2)          # tr(K ∂K⁻¹)
+            quad = tr(Gi * (U' * (dK * U)))
+            push!(grad, -0.5 * (trC - mk * trK + quad))
+            A = _ar1_sdsi(nn, ρk)
+            KU = similar(U)
+            for a in 1:mk
+                V = reshape(view(U, :, a), s.nr, s.nc)
+                KU[:, a] = vec(byrow ? A * V : V * A')
+            end
+            push!(fs, -(r.Z * vec(KU)))
         end
     end
     # average information: AI_ij = ½ f_i' P f_j, P f = R⁻¹f − R⁻¹W C⁻¹ W'R⁻¹ f

@@ -72,6 +72,44 @@ covariance matrix of reduced rank) are common for random regressions;
 there the likelihood is flat in some directions and the parameter-change
 criterion `tol` alone may need many iterates.
 
+### Spatial analysis of field trials (AR1 × AR1)
+
+Neighbouring plots of a field trial share environmental trends. The
+separable autoregressive model (Gilmour, Cullis and Verbyla, 1997) adds
+a spatial effect with one level per cell of the `nrow × ncol` grid,
+
+```math
+\operatorname{var}(\mathbf{s}) = \sigma^2_s\,
+\mathbf{\Sigma}_c(\rho_c) \otimes \mathbf{\Sigma}_r(\rho_r),
+\qquad [\mathbf{\Sigma}(\rho)]_{ij} = \rho^{|i-j|},
+```
+
+and keeps an independent residual (the nugget). [`AR1xAR1`](@ref) is
+its sparse inverse correlation matrix (a 9-point stencil, from the
+tridiagonal [`ar1_inv`](@ref)); [`grid_incidence`](@ref) relates plots
+to cells, rows varying fastest. [`reml`](@ref) estimates both
+correlations with the variances, by AI-REML with exact derivatives of
+``\mathbf{K}^{-1}``:
+
+```julia
+Zg = incidence(d.geno, ngeno)
+Zs = grid_incidence(d.row, d.col)               # nrow × ncol cells
+X  = incidence(d.rep)[1]
+res = reml(d.y, X, [RandomEffect(Zg, I, 10.0; name = "geno"),
+                    RandomEffect(Zs, AR1xAR1(nrow, ncol, 0.3, 0.3), 10.0; name = "spatial")];
+           σ²e = 5.0, param = :cholesky)
+res.G0[2], res.ρ, res.σ²e                       # σ²s, (ρ_row, ρ_col), nugget
+```
+
+This is the likelihood of ASReml's or Echidna's `residual ar1(col).ar1(row)`
+with a `units` term, and of sommer's `vsm(ar1m(col), ar1m(row), ism(one))`:
+on a 20 × 25 field with 100 genotypes and 5 replicates, the estimates
+agree with sommer 4.5 to ``10^{-9}`` and with Echidna 2.17 to
+``2 \times 10^{-6}``. Because the spatial effect is random rather than
+residual, cells without plots and several plots per cell need no special
+treatment. A spatial process without a nugget is the boundary
+``\sigma^2_e \to 0`` of this model.
+
 ---
 
 ## Bayesian Gibbs Sampling
