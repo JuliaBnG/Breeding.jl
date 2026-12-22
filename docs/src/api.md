@@ -53,6 +53,8 @@ mt_stack
 mt_rinv
 associate_incidence
 grid_incidence
+bspline_basis
+pspline_2d
 mtpblup
 ```
 

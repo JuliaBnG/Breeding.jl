@@ -110,6 +110,33 @@ residual, cells without plots and several plots per cell need no special
 treatment. A spatial process without a nugget is the boundary
 ``\sigma^2_e \to 0`` of this model.
 
+### Spatial trends as 2D P-splines (PS-ANOVA)
+
+Instead of a parametric correlation, the trend can be a smooth surface
+of the plot coordinates: a tensor-product P-spline (Eilers and Marx,
+1996) written as a mixed model. [`pspline_2d`](@ref) builds it in the
+PS-ANOVA form of SpATS (Rodríguez-Álvarez et al., 2018): fixed linear
+terms and five smooth terms (two main effects, two varying
+coefficients and the interaction), each a [`RandomEffect`](@ref) with a
+diagonal ``\mathbf{K}^{-1}`` from the eigenvalues of the difference
+penalty. Their variances are the smoothing parameters, so
+[`reml`](@ref) needs nothing special:
+
+```julia
+Xs, sp = pspline_2d(d.col, d.row; nseg = (10, 10), names = ("col", "row"))
+X = hcat(incidence(d.rep)[1], Xs)
+res = reml(d.y, X, [RandomEffect(Zg, I, 10.0; name = "geno"); sp];
+           σ²e = 5.0, param = :cholesky, maxiter = 1000)
+```
+
+The basis, its reparametrisation and its scaling follow SpATS's
+`PSANOVA()`, so the variance components are comparable: on a 20 × 25
+field (the same model as SpATS with `genotype.as.random = TRUE`) the
+log-likelihood equals SpATS's deviance, and the nonzero components
+agree to ``4 \times 10^{-6}``. Smooth terms often have zero variance;
+on the log-Cholesky scale such a term approaches the boundary slowly
+(127 iterations there), and `param = :natural` may not converge.
+
 ---
 
 ## Bayesian Gibbs Sampling
