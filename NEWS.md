@@ -1,5 +1,20 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### New
+
+- 2D P-spline spatial trends (roadmap TODO-B4, second part):
+  `bspline_basis(x; nseg, degree)` and
+  `pspline_2d(x1, x2; nseg, degree, pord, nest_div)`, which returns the
+  fixed polynomial terms and five `RandomEffect`s of SpATS's PS-ANOVA
+  decomposition (diagonal penalties, one variance each), fitted by
+  `reml` as they are. Basis, reparametrisation and scaling follow SpATS,
+  and on a 20 × 25 field trial the variance components agree with
+  SpATS 1.0.20 to 4e-6, with equal log-likelihoods. SpATS's
+  single-term `SAP()` form, with two overlapping variances, is not
+  supported.
+
 ## v0.8.3 (2026-12-22)
 
 ### New
