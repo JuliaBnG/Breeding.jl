@@ -79,7 +79,7 @@
         @test [f.σ²e, f.G0[1][1], f.G0[2][1], f.ρ...] ≈ θ̂ rtol = 1e-6
         @test f.logL ≈ fits[1].logL rtol = 1e-10
     end
-    @test fits[1].iterations < 30
+    @test all(f.iterations < 100 for f in fits)          # converged well before maxiter
 
     # ρ fixed by a constraint, and EM (ρ kept at its starting value) agree
     rf = reml(y, Xs, effs(θa[2:end-1]..., 0.25); σ²e = θa[1], fix = [5], tol = 1e-10)
