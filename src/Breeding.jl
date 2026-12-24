@@ -78,4 +78,6 @@ export SamplerChains, chain_summary, rhat, ess_bulk, ess_tail, mcse_mean, mcse_q
 export ELPDResult, waic, psis_loo, elpd_compare, ppc_pvalues
 export TM1997, OC_fixsex2, OCSContributions, feasible, rocs, robust_ocs, ROCSResult, ocs, OCSResult
 
+include("precompile.jl")
+
 end # module Breeding
