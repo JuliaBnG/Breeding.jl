@@ -224,25 +224,28 @@ end
 end
 
 @testset "REML: V-space back-end" begin
-    # 300 genotyped animals, one record each (in shuffled order), dense
-    # kernels; V-space equals the MME (dense) back-end
+    # 300 genotyped animals, two records each (in shuffled order), dense
+    # kernels; V-space equals the MME (dense) back-end. Repeated records
+    # keep every variance away from zero, whatever numbers the RNG of
+    # the Julia version draws.
     rng = Xoshiro(20261224)
-    n, m = 300, 400
-    M = Float64.(rand(rng, 0:2, n, m))
-    Mc = M .- sum(M; dims = 1) ./ n
+    q, m = 300, 400
+    n = 2q
+    M = Float64.(rand(rng, 0:2, q, m))
+    Mc = M .- sum(M; dims = 1) ./ q
     G = Mc * Mc' ./ m
-    G = 0.95 .* G ./ (sum(diag(G)) / n) + 0.05I
+    G = 0.95 .* G ./ (sum(diag(G)) / q) + 0.05I
     D = Matrix(Symmetric(G .^ 2)) + 0.05I
     gi, di = inv(Symmetric(G)), inv(Symmetric(D))
     gi, di = Matrix((gi + gi') / 2), Matrix((di + di') / 2)
-    ord = randperm(rng, n)
-    u = cholesky(Symmetric(G)).L * randn(rng, n) .* sqrt(3.0)
-    v = cholesky(Symmetric(D)).L * randn(rng, n)
+    ord = shuffle(rng, repeat(1:q, 2))
+    u = cholesky(Symmetric(G)).L * randn(rng, q) .* sqrt(3.0)
+    v = cholesky(Symmetric(D)).L * randn(rng, q)
     grp = rand(rng, 1:3, n)
     class = rand(rng, 1:2, n)
     y = [5.0 + grp[k] + u[ord[k]] + v[ord[k]] + randn(rng) * sqrt(class[k] == 1 ? 3.0 : 6.0) for k in 1:n]
     X, _ = incidence(grp)
-    Z = incidence(ord, n)
+    Z = incidence(ord, q)
     for (effs, res) in (([RandomEffect(Z, gi, 2.0)], Homogeneous(4.0)),
                         ([RandomEffect(Z, gi, 2.0), RandomEffect(Z, di, 1.0)],
                          HetClasses(class, [4.0, 4.0])))
@@ -260,6 +263,13 @@ end
     # not eligible: sparse K⁻¹, multi-component, MultiTrait
     @test !Breeding._vspace_ok([RandomEffect(Z, sparse(gi), 2.0)], Homogeneous(1.0), n)
     @test_throws ArgumentError reml(y, X, [RandomEffect(Z, sparse(gi), 2.0)]; σ²e = 4.0, backend = :vspace)
+end
+
+@testset "REML: AIinv at a singular AI matrix" begin
+    A = [2.0 1.0; 1.0 3.0]
+    @test Breeding._aiinv(A) ≈ inv(A)
+    S = [1.0 1.0; 1.0 1.0]                      # exactly singular
+    @test Breeding._aiinv(S) ≈ pinv(S)
 end
 
 @testset "REML: unstructured G, rank-1 truth (near the boundary)" begin

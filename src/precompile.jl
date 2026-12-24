@@ -4,13 +4,16 @@
 using PrecompileTools: @setup_workload, @compile_workload
 
 @setup_workload begin
+    # designs fixed by construction (the RNG draws differently across Julia
+    # versions); only the records are random
     rng = Random.Xoshiro(20261224)
-    nf, no = 10, 30
+    nf, no = 10, 60
     n = nf + no
-    sire = [zeros(Int, nf); rand(rng, 1:2:nf, no)]
-    dam = [zeros(Int, nf); rand(rng, 2:2:nf, no)]
+    k = 0:no-1
+    sire = [zeros(Int, nf); 1 .+ 2 .* (k .% 5)]                 # sires 1, 3, …, 9
+    dam = [zeros(Int, nf); 2 .+ 2 .* ((k .÷ 5 .+ k) .% 5)]     # dams 2, …, 10, crossed with sires
     ped = DataFrame(sire = sire, dam = dam)
-    ph = DataFrame(id = collect(nf+1:n), dam = dam[nf+1:end], sex = rand(rng, 1:2, no), hg = rand(rng, 1:3, no),
+    ph = DataFrame(id = collect(nf+1:n), dam = dam[nf+1:end], sex = 1 .+ k .% 2, hg = 1 .+ (k .÷ 2) .% 3,
                    y = randn(rng, no), y2 = randn(rng, no))
     nr, nc = 4, 5
     row, col = repeat(1:nr, nc), repeat(1:nc, inner = nr)

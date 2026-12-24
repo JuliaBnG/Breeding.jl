@@ -426,6 +426,21 @@ models when ``n`` is at most twice the number of random levels and the
 matrices take less than half the free memory, otherwise `:sparse` above
 2000 equations and `:dense` below.
 """
+# Inverse of the AI matrix for the sampling covariance of the estimates. At a
+# point on the boundary of the parameter space (a variance at zero, a
+# covariance matrix of reduced rank) the AI matrix can be singular; the
+# Moore–Penrose pseudo-inverse is returned then (zero variance along the
+# null directions) instead of failing at the end of an otherwise usable fit.
+function _aiinv(AI::AbstractMatrix)
+    S = Symmetric(Matrix{Float64}(AI))
+    try
+        inv(S)
+    catch e
+        e isa Union{SingularException,LAPACKException} || rethrow()
+        pinv(S)
+    end
+end
+
 function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:RandomEffect};
               σ²e = nothing, residual = nothing, method::Symbol = :ai, param::Symbol = :natural,
               zero = Int[], fix = Int[], equal = Vector{Int}[], tol = 1e-8, ltol = nothing,
@@ -497,7 +512,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     mats = _unpack(θ, dims)
     R = mats[1:nR]
     nθR = sum(d * (d + 1) ÷ 2 for d in dims[1:nR])
-    AIinv = K === nothing ? inv(ev.AI) : K * (Symmetric(K' * ev.AI * K) \ K')
+    AIinv = K === nothing ? _aiinv(ev.AI) : K * _aiinv(K' * ev.AI * K) * K'
     REMLResult(hom ? R[1][1, 1] : NaN, mats[nR+1:end], ev.logL, AIinv, reduce(hcat, hist), logLs, it,
                ev.x, θ[1:nθR], steps, R, θ[_ncov(dims)+1:end])
 end

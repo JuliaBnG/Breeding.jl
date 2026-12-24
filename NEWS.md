@@ -23,6 +23,10 @@
     with a boundary estimate, 31 iterations instead of 500.
   - If no AI or EM step keeps the log-likelihood, the iteration stops
     (the maximum within rounding) instead of repeating the same point.
+  - A fit that ends on the boundary no longer fails while computing
+    `AIinv`: when the AI matrix is singular, its Moore–Penrose
+    pseudo-inverse is returned (zero sampling variance along the null
+    directions).
 
 ### New
 
