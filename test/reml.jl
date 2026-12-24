@@ -222,3 +222,72 @@ end
     @test reml(yw, Xw, RandomEffect[]; residual = mw, maxiter = 0).logL ≈ Lw
     @test nested([1.0 2; 3 4; 5 6], [2, 1, 2]) == sparse([0 0 1 2; 3 4 0 0; 0 0 5 6])
 end
+
+@testset "REML: V-space back-end" begin
+    # 300 genotyped animals, one record each (in shuffled order), dense
+    # kernels; V-space equals the MME (dense) back-end
+    rng = Xoshiro(20261224)
+    n, m = 300, 400
+    M = Float64.(rand(rng, 0:2, n, m))
+    Mc = M .- sum(M; dims = 1) ./ n
+    G = Mc * Mc' ./ m
+    G = 0.95 .* G ./ (sum(diag(G)) / n) + 0.05I
+    D = Matrix(Symmetric(G .^ 2)) + 0.05I
+    gi, di = inv(Symmetric(G)), inv(Symmetric(D))
+    gi, di = Matrix((gi + gi') / 2), Matrix((di + di') / 2)
+    ord = randperm(rng, n)
+    u = cholesky(Symmetric(G)).L * randn(rng, n) .* sqrt(3.0)
+    v = cholesky(Symmetric(D)).L * randn(rng, n)
+    grp = rand(rng, 1:3, n)
+    class = rand(rng, 1:2, n)
+    y = [5.0 + grp[k] + u[ord[k]] + v[ord[k]] + randn(rng) * sqrt(class[k] == 1 ? 3.0 : 6.0) for k in 1:n]
+    X, _ = incidence(grp)
+    Z = incidence(ord, n)
+    for (effs, res) in (([RandomEffect(Z, gi, 2.0)], Homogeneous(4.0)),
+                        ([RandomEffect(Z, gi, 2.0), RandomEffect(Z, di, 1.0)],
+                         HetClasses(class, [4.0, 4.0])))
+        @test Breeding._vspace_ok(effs, res, n)
+        rd = reml(y, X, effs; residual = res, backend = :dense, tol = 1e-10)
+        rv = reml(y, X, effs; residual = res, backend = :vspace, tol = 1e-10)
+        ra = reml(y, X, effs; residual = res, tol = 1e-10)          # :auto picks :vspace
+        @test rv.logL ≈ rd.logL rtol = 1e-10
+        @test ra.logL == rv.logL
+        @test [G0[1] for G0 in rv.G0] ≈ [G0[1] for G0 in rd.G0] rtol = 1e-6
+        @test [R[1] for R in rv.R0] ≈ [R[1] for R in rd.R0] rtol = 1e-6
+        @test rv.AIinv ≈ rd.AIinv rtol = 1e-5
+        @test rv.solutions ≈ rd.solutions rtol = 1e-5 atol = 1e-8
+    end
+    # not eligible: sparse K⁻¹, multi-component, MultiTrait
+    @test !Breeding._vspace_ok([RandomEffect(Z, sparse(gi), 2.0)], Homogeneous(1.0), n)
+    @test_throws ArgumentError reml(y, X, [RandomEffect(Z, sparse(gi), 2.0)]; σ²e = 4.0, backend = :vspace)
+end
+
+@testset "REML: unstructured G, rank-1 truth (near the boundary)" begin
+    # 4 environments, rank-1 genetic covariance among them: the REML
+    # estimate is close to singular. Every iterate stays positive
+    # definite with condition number ≤ 1e10, and the AI fit reaches the
+    # log-likelihood of a long EM run.
+    rng = Xoshiro(7)
+    E, q = 4, 120
+    λ = [2.0, 1.5, -1.0, 0.5]
+    G = λ * λ'
+    g = randn(rng, q) * λ'                      # q × E, rank 1
+    env = repeat(1:E, inner = q)
+    gen = repeat(1:q, outer = E)
+    keep = rand(rng, length(env)) .< 0.8
+    env, gen = env[keep], gen[keep]
+    y = [3.0 * e + g[i, e] + randn(rng) * sqrt(1.0 + e / 2) for (i, e) in zip(gen, env)]
+    X, _ = incidence(env)
+    Zs = [sparse(findall(==(e), env), gen[env.==e], 1.0, length(y), q) for e in 1:E]
+    res = HetClasses(env, fill(2.0, E))
+    G0 = Matrix(1.0I, E, E) .+ 0.1
+    for param in (:cholesky, :natural)
+        r = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, param, maxiter = 300)
+        ev = eigvals(Symmetric(r.G0[1]))
+        @test isfinite(r.logL)
+        @test ev[1] > 0 && ev[1] ≥ 1e-10 * ev[end] * (1 - 1e-6)
+        @test all(diff(r.logLs) .≥ -1e-9)               # never decreases
+        rem = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, method = :em, maxiter = 3000, tol = 1e-12)
+        @test r.logL ≥ rem.logL - 1e-3
+    end
+end

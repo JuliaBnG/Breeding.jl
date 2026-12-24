@@ -347,8 +347,14 @@ all of them. The residual structure is a [`MultiTrait`](@ref).
   made safely positive definite by adding ``\\tau I``, ``\\tau = \\max(0,
   \\delta - \\lambda_{min})``, ``\\delta = 3 \\times 10^{-6}\\lambda_{max}``
   (WOMBAT's default modification). A step must not decrease the
-  log-likelihood; otherwise it is halved up to `maxhalve` times, then
-  replaced by an EM step.
+  log-likelihood; otherwise half of it is tried, then up to `maxhalve`
+  Marquardt-damped steps ``(H + \\mu\\operatorname{diag}H)^{-1}g``, ``\\mu =
+  10^{-3}, 10^{-2}, \\ldots``, which turn towards scaled gradient ascent in
+  the directions where ``H`` is nearly singular (near the boundary of the
+  parameter space) instead of shortening the whole step, then an EM step,
+  shortened towards the current point until it is in the parameter space
+  and does not decrease the log-likelihood. If none does, the iteration
+  stops (the maximum within rounding).
 - `:em` – expectation maximization: for homogeneous residuals
   ``(n - p)\\sigma^2_e = e'y``; otherwise, for every residual class,
   ``R_0 = N^{-1}\\sum_g E(e_g e_g' \\mid y)`` over its ``N`` groups, with
@@ -370,7 +376,7 @@ gradient ``K'g`` and average information ``K'AK``; `AIinv` is then
 constraints and taken only if it does not decrease the log-likelihood.
 
 `param` (AI only): `:natural` takes AI steps on the covariances
-themselves (steps leaving the parameter space are halved);
+themselves (steps leaving the parameter space are damped);
 `:cholesky` on log residual variances (single-trait structures), the
 Cholesky factors of all other covariance matrices with log-transformed
 diagonals, and ``\\operatorname{atanh}\\rho`` for AR1 correlations,
@@ -380,7 +386,11 @@ transformed with the Jacobian (as in WOMBAT). With `:cholesky`, no
 element of a step may exceed `maxstep` (the step is scaled down), and
 every Cholesky pivot is kept at least ``10^{-4}`` times the largest
 pivot of its matrix, so that estimates on the boundary of the parameter
-space remain numerically positive definite.
+space remain numerically positive definite. With either `param`, every
+covariance matrix of order > 1 is kept at a condition number of at most
+``10^{10}`` (eigenvalues floored at ``10^{-10}`` times the largest):
+otherwise, near a singular matrix, rounding in ``\\log|C|`` can make the
+log-likelihood appear to increase without bound.
 
 Iteration stops when the largest change in a covariance parameter is
 below `tol` times the largest parameter (at least 1); or, if `ltol` is
@@ -403,9 +413,18 @@ over all iterates. `:dense` then inverts ``C`` densely (small models);
 `:sparse` reuses the symbolic CHOLMOD factorisation, takes the traces
 from the selected inverse of ``C`` on its own pattern (Takahashi
 equations, via SelectedInversion.jl) and the AI matrix from solves with
-the factor; `:auto` (default) uses `:sparse` above 2000 equations.
-Dense relationship matrices (e.g. ``G^{-1}``) make the corresponding
-blocks of ``C`` and its factor dense.
+the factor. Dense relationship matrices (e.g. ``G^{-1}``) make the
+corresponding blocks of ``C`` and its factor dense. `:vspace` works with
+``V = \\sum_c \\sigma^2_c D_c + \\sum_k \\sigma^2_k Z_kK_kZ_k'`` (``n \\times
+n``) instead of ``C``, as GCTA, HIBLUP and LDAK do: ``K_k`` is computed
+once from the given ``K_k^{-1}``, and each evaluation factors and
+inverts ``V`` (about ``n^3`` flops and two ``n \\times n`` matrices plus
+one per kernel, whatever the number of kernels). It needs
+single-component random effects with dense `Kinv` and a `Homogeneous`
+or `HetClasses` residual. `:auto` (default) uses `:vspace` for such
+models when ``n`` is at most twice the number of random levels and the
+matrices take less than half the free memory, otherwise `:sparse` above
+2000 equations and `:dense` below.
 """
 function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:RandomEffect};
               σ²e = nothing, residual = nothing, method::Symbol = :ai, param::Symbol = :natural,
@@ -414,7 +433,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     _check_matrix_kinv(effects, "reml")
     method in (:ai, :em) || throw(ArgumentError("method must be :ai or :em"))
     param in (:natural, :cholesky) || throw(ArgumentError("param must be :natural or :cholesky"))
-    backend in (:auto, :dense, :sparse) || throw(ArgumentError("backend must be :auto, :dense or :sparse"))
+    backend in (:auto, :dense, :sparse, :vspace) || throw(ArgumentError("backend must be :auto, :dense, :sparse or :vspace"))
     (σ²e === nothing) == (residual === nothing) &&
         throw(ArgumentError("give exactly one of σ²e or residual"))
     res = residual === nothing ? Homogeneous(σ²e) : residual
@@ -428,13 +447,21 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     dims = [size.(Rm, 1); size.(G0, 1)]
     logv = [k ≤ nR && dims[k] == 1 for k in eachindex(dims)]
     W = SparseMatrixCSC{Float64,Int}(hcat(sparse(X), (r.Z for r in effects)...))
-    # log|K_k| from K_k⁻¹ (constant over iterations)
-    logK = [-_logdet_spd(r.Kinv) for r in effects]
-    store = _setup(yv, X, W, effects, blocks, zero)
-    neq = length(store.keepcol)
-    p = neq - sum(size(r.Z, 2) for r in effects; init = 0)
-    be = backend == :auto ? (neq > 2000 ? :sparse : :dense) : backend
     sk = [k for (k, r) in enumerate(effects) if r.Kinv isa AR1xAR1]   # spatial effects
+    vok = _vspace_ok(effects, res, n)
+    backend == :vspace && !vok && throw(ArgumentError(
+        "backend = :vspace needs single-component effects with dense K⁻¹, a Homogeneous or HetClasses residual, and memory for the n × n matrices"))
+    neq = size(X, 2) - length(unique(zero)) + sum(size(r.Z, 2) for r in effects; init = 0)
+    be = backend == :auto ? (vok ? :vspace : neq > 2000 ? :sparse : :dense) : backend
+    if be == :vspace
+        store = _vspace_setup(yv, X, effects, res, zero, n)
+        logK = zeros(length(effects))                  # in log|V|
+    else
+        # log|K_k| from K_k⁻¹ (constant over iterations)
+        logK = [-_logdet_spd(r.Kinv) for r in effects]
+        store = _setup(yv, X, W, effects, blocks, zero)
+    end
+    p = neq - sum(size(r.Z, 2) for r in effects; init = 0)
     θ = [_pars([Rm; G0]); reduce(vcat, [[r.Kinv.ρrow, r.Kinv.ρcol] for r in effects[sk]]; init = Float64[])]
     K = _constraints(length(θ), fix, equal)
     if K !== nothing
@@ -455,6 +482,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     while it < maxiter
         θn, λ = method == :em ? (_em_pars(ev, θ, dims), 0.0) :
                 _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
+        λ < 0 && break                      # no step keeps the log-likelihood: stop at θ
         evn = _reml_eval(ctx, θn; full = true)
         conv = maximum(abs, θn - θ) < tol * max(1, maximum(abs, θ)) ||
                (ltol !== nothing && λ > 0 && evn.logL - ev.logL < ltol &&
@@ -527,39 +555,93 @@ function _gain(ev, θ, ctx, param)
     dot(g, _modify_ai(H) \ g) / 2
 end
 
-# AI step from θ, halved until the log-likelihood does not decrease; EM
-# step if no step length does. Returns the new parameters and the
-# fraction of the AI step taken (0 for the EM step).
+# AI step from θ: the full step, or half of it, if the log-likelihood does
+# not decrease; otherwise a Marquardt-damped step (H + μ diag H)⁻¹g with μ
+# = 10⁻³, 10⁻², … (`maxhalve` tries), which turns towards scaled gradient
+# ascent in the directions where the AI matrix is nearly singular (on the
+# boundary of the parameter space), instead of shortening the whole
+# step; then an EM step. Returns the new parameters and the step factor
+# (1 or ½ for the undamped step, 1/(1 + μ) for a damped one, 0 for the EM
+# step, -1 if no step keeps the log-likelihood: θ is returned and the
+# iteration stops, at the maximum within rounding).
 function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
     (; dims, logv) = ctx
     K = ctx.cons.K
     if K !== nothing
-        step = K * (_modify_ai(K' * ev.AI * K) \ (K' * ev.grad))
-        cand = λ -> θ + λ * step
-        ok = c -> _valid(c, dims)
+        g, H = K' * ev.grad, K' * ev.AI * K
+        cand = s -> θ + K * s
     elseif param == :natural
-        step = _modify_ai(ev.AI) \ ev.grad
-        cand = λ -> θ + λ * step
-        ok = c -> _valid(c, dims)
+        g, H = ev.grad, ev.AI
+        cand = s -> θ + s
     else
         J = _jacobian(θ, dims, logv)
         φ = _to_phi(θ, dims, logv)
-        step = _modify_ai(J' * ev.AI * J) \ (J' * ev.grad)
-        big = maximum(abs, step)
-        big > maxstep && (step .*= maxstep / big)
-        cand = λ -> _from_phi(_floor_phi!(φ + λ * step, dims, logv), dims, logv)
-        ok = c -> true
+        g, H = J' * ev.grad, J' * ev.AI * J
+        cand = s -> _from_phi(_floor_phi!(φ + s, dims, logv), dims, logv)
     end
-    λ = 1.0
-    for _ in 0:maxhalve
-        c = cand(λ)
-        ok(c) && _reml_eval(ctx, c; full = false).logL ≥ ev.logL && return c, λ
-        λ /= 2
+    Hm = Matrix(_modify_ai(H))
+    cap = param == :cholesky && K === nothing
+    function attempt(s)
+        if cap                                     # no element of a step beyond maxstep
+            b = maximum(abs, s; init = 0.0)
+            b > maxstep && (s = s .* (maxstep / b))
+        end
+        c = cand(s)
+        _valid(c, dims) || return nothing
+        K === nothing && (c = _condfloor(c, dims))
+        _reml_eval(ctx, c; full = false).logL ≥ ev.logL ? c : nothing
     end
+    s0 = Symmetric(Hm) \ g
+    for λ in (1.0, 0.5)
+        c = attempt(λ .* s0)
+        c === nothing || return c, λ
+    end
+    dH = diag(Hm)
+    D = Diagonal(max.(dH, 1e-12 * maximum(dH)))
+    μ = 1e-3
+    for _ in 1:maxhalve
+        c = attempt(Symmetric(Hm + μ * D) \ g)
+        c === nothing || return c, 1 / (1 + μ)
+        μ *= 10
+    end
+    # EM step (projected onto the constraints), shortened towards θ until
+    # it is in the parameter space and does not decrease the log-likelihood:
+    # in exact arithmetic an EM step never does either, but on the boundary
+    # rounding can leave it outside (an indefinite matrix)
     em = _em_pars(ev, θ, dims)
-    K === nothing && return em, 0.0
-    em = _project(em, θ, ctx.cons)
-    _valid(em, dims) && _reml_eval(ctx, em; full = false).logL ≥ ev.logL ? (em, 0.0) : (θ, 0.0)
+    K === nothing || (em = _project(em, θ, ctx.cons))
+    α = 1.0
+    for _ in 0:maxhalve
+        c = θ + α * (em - θ)
+        # on the Cholesky scale, EM steps keep the pivot floor of AI steps:
+        # otherwise a covariance matrix can become numerically singular,
+        # where log|G| swamps the log-likelihood
+        _valid(c, dims) && cap && (c = _from_phi(_floor_phi!(_to_phi(c, dims, logv), dims, logv), dims, logv))
+        _valid(c, dims) && K === nothing && (c = _condfloor(c, dims))
+        _valid(c, dims) && _reml_eval(ctx, c; full = false).logL ≥ ev.logL && return c, 0.0
+        α /= 2
+    end
+    θ, -1.0
+end
+
+# keep every covariance matrix of order > 1 at a condition number of at
+# most 1/rel (eigenvalues floored at rel times the largest): a pivot floor
+# alone does not bound it, and with G₀⁻¹ of order 10¹⁴ in C the
+# log-likelihood is lost to rounding (it can even appear to increase
+# without bound towards a singular G₀)
+function _condfloor(θ, dims; rel = 1e-10)
+    mats = _unpack(θ, dims)
+    changed = false
+    for (k, M) in enumerate(mats)
+        size(M, 1) > 1 || continue
+        E = eigen(Symmetric(M))
+        lo = rel * maximum(E.values)
+        minimum(E.values) ≥ lo && continue
+        mats[k] = Matrix(Symmetric(E.vectors * Diagonal(max.(E.values, lo)) * E.vectors'))
+        changed = true
+    end
+    changed || return θ
+    [_pars(mats); θ[_ncov(dims)+1:end]]
 end
 
 # ---- assembly --------------------------------------------------------
@@ -738,6 +820,7 @@ end
 # log-likelihood at θ; with `full`, also gradient, AI matrix (covariance
 # scale), EM updates and solutions
 function _reml_eval(ctx, θ; full::Bool)
+    ctx.be == :vspace && return _vspace_eval(ctx, θ; full)
     (; yv, W, effects, blocks, nR, dims, hom, p, be, store, sk) = ctx
     _valid(θ, dims) || return (logL = -Inf,)
     mats = _unpack(θ, dims)
@@ -901,3 +984,140 @@ end
 # is factored sparsely, so K⁻¹ of a large pedigree is never made dense
 _logdet_spd(K::SparseMatrixCSC) = logdet(cholesky(Symmetric(K)))
 _logdet_spd(K::AbstractMatrix) = logdet(cholesky(Symmetric(Matrix(K))))
+
+# ---- V-space back-end --------------------------------------------------
+# Models whose random effects all have one component and a dense K⁻¹
+# (genomic relationship matrices), with a diagonal residual: the REML
+# quantities are computed from V = Σ_c σ²_c D_c + Σ_k σ²_k Z_k K_k Z_k′
+# (n × n, D_c the indicator of residual class c), as in GCTA, HIBLUP and
+# LDAK, instead of the mixed-model equations, whose coefficient matrix
+# would be dense of order p + Σ q_k: ½(n³ + …) flops per evaluation
+# whatever the number of kernels, and memory for 1 + (number of kernels)
+# n × n matrices.
+
+# eligible: single-component effects with dense K⁻¹ (no AR1xAR1), a
+# Homogeneous or HetClasses residual, n no larger than twice the levels
+# (otherwise the MME are smaller), and the matrices within half the free
+# memory
+function _vspace_ok(effects, res, n)
+    isempty(effects) && return false
+    res isa Union{Homogeneous,HetClasses} || return false
+    all(r -> ncomponents(r) == 1 && r.Kinv isa Matrix && !(r.Kinv isa AR1xAR1), effects) || return false
+    q = sum(nlevels, effects)
+    n ≤ 2q || return false
+    8.0 * (length(effects) + 2) * n^2 + 8.0 * maximum(nlevels, effects)^2 < 0.5 * Sys.free_memory()
+end
+
+# row → column of Z if every row has one entry equal to 1 (else nothing)
+function _single_ones(Z::SparseMatrixCSC)
+    col = zeros(Int, size(Z, 1))
+    rows, vals = rowvals(Z), nonzeros(Z)
+    for j in axes(Z, 2), t in nzrange(Z, j)
+        (vals[t] == 1 && col[rows[t]] == 0) || return nothing
+        col[rows[t]] = j
+    end
+    all(>(0), col) ? col : nothing
+end
+
+function _vspace_setup(yv, X, effects, res, zero, n)
+    keepcol = setdiff(1:size(X, 2), zero)
+    Xd = Matrix{Float64}(X[:, keepcol])
+    Vk, Kk, cols = Matrix{Float64}[], Any[], Any[]
+    for r in effects
+        F = cholesky(Symmetric(Matrix{Float64}(r.Kinv)))
+        K = inv(F)                                     # K from K⁻¹, once
+        F = nothing
+        c = _single_ones(r.Z)
+        push!(Vk, c === nothing ? Matrix(r.Z * K * r.Z') : c == 1:size(K, 1) ? K : K[c, c])
+        # û = σ² K Z′Py: with every level recorded exactly once, Z′(V_k Py)
+        bij = c !== nothing && length(c) == size(r.Z, 2) && allunique(c)
+        push!(Kk, bij ? nothing : K)
+        push!(cols, c)
+    end
+    cls = res isa Homogeneous ? ones(Int, n) : copy(res.class)
+    (; keepcol, Xd, Vk, Kk, cols, cls, ncls = maximum(cls),
+     buf = Matrix{Float64}(undef, n, n), last = Ref(Float64[]))
+end
+
+function _vspace_eval(ctx, θ; full::Bool)
+    (; yv, W, effects, nR, dims, store) = ctx
+    _valid(θ, dims) || return (logL = -Inf,)
+    (; Xd, Vk, Kk, cols, cls, buf) = store
+    n = length(yv)
+    σc, σk = θ[1:nR], θ[nR+1:end]
+    V = buf
+    if store.last[] == θ                               # factor of this θ still in buf
+        F = Cholesky(V, 'U', 0)
+    else
+        store.last[] = Float64[]
+        copyto!(V, Vk[1])
+        lmul!(σk[1], V)
+        for k in 2:length(Vk)
+            axpy!(σk[k], Vk[k], V)
+        end
+        @inbounds for i in 1:n
+            V[i, i] += σc[cls[i]]
+        end
+        F = cholesky!(Symmetric(V, :U); check = false)
+        issuccess(F) || return (logL = -Inf,)
+        store.last[] = copy(θ)
+    end
+    ViX = F \ Xd
+    Viy = F \ yv
+    Fx = cholesky(Symmetric(Xd' * ViX); check = false)
+    issuccess(Fx) || return (logL = -Inf,)
+    b = Fx \ (Xd' * Viy)
+    Py = Viy - ViX * b
+    logL = -0.5 * (dot(yv, Py) + logdet(F) + logdet(Fx))
+    full || return (logL = logL,)
+    # V⁻¹ in place of the factor; P = V⁻¹ − B (V⁻¹X)′ with B = V⁻¹X(X′V⁻¹X)⁻¹
+    # is applied, never formed
+    LinearAlgebra.inv!(F)
+    store.last[] = Float64[]
+    Vi = buf
+    B = ViX / Fx
+    Pmul(Fm) = Vi * Fm - B * (ViX' * Fm)
+    grad, fs = Float64[], Vector{Float64}[]
+    em_R, em_G = Matrix{Float64}[], Matrix{Float64}[]
+    for c in 1:nR
+        idx = findall(==(c), cls)
+        trP = sum(Vi[i, i] - dot(view(B, i, :), view(ViX, i, :)) for i in idx)
+        quad = sum(abs2, view(Py, idx))
+        push!(grad, -0.5 * (trP - quad))
+        f = zeros(n)
+        f[idx] = Py[idx]
+        push!(fs, f)
+        push!(em_R, fill(σc[c] + σc[c]^2 * (quad - trP) / length(idx), 1, 1))
+    end
+    for k in eachindex(Vk)
+        VPy = Vk[k] * Py
+        trP = dot(Vi, Vk[k]) - dot(B, Vk[k] * ViX)     # tr(P V_k)
+        quad = dot(Py, VPy)
+        push!(grad, -0.5 * (trP - quad))
+        push!(fs, VPy)
+        push!(em_G, fill(σk[k] + σk[k]^2 * (quad - trP) / nlevels(effects[k]), 1, 1))
+    end
+    Fm = reduce(hcat, fs)
+    AI = 0.5 .* (Fm' * Pmul(Fm))
+    x = _vspace_solutions(W, effects, store, b, σk, Kk, cols, Py, fs[nR+1:end])
+    (logL = logL, grad = grad, AI = Symmetric((AI + AI') ./ 2), em_R = em_R, em_G = em_G, x = x)
+end
+
+# b̂ and û_k = σ²_k K_k Z_k′Py in the order of the columns of W
+function _vspace_solutions(W, effects, store, b, σk, Kk, cols, Py, VPy)
+    x = zeros(size(W, 2))
+    x[store.keepcol] = b
+    o = size(W, 2) - sum(size(r.Z, 2) for r in effects)
+    for (k, r) in enumerate(effects)
+        q = size(r.Z, 2)
+        if Kk[k] === nothing                           # Z a bijection of records and levels
+            u = zeros(q)
+            u[cols[k]] = σk[k] .* VPy[k]
+        else
+            u = σk[k] .* (Kk[k] * (r.Z' * Py))
+        end
+        x[o+1:o+q] = u
+        o += q
+    end
+    x
+end
