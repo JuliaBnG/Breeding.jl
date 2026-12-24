@@ -1,5 +1,56 @@
 # Breeding.jl release notes
 
+## v0.8.5 (2026-12-24)
+
+### Fixed
+
+- `reml` (AI) near the boundary of the parameter space:
+  - The EM fall-back step was taken unchecked. On the boundary,
+    rounding could leave it indefinite, and the next AI step then failed
+    with a `PosDefException` (an unstructured 15 × 15 G across
+    environments in the benchmark's Scenario 5). It is now shortened
+    towards the current point until it is positive definite and does
+    not decrease the log-likelihood. With `param = :cholesky` it also
+    keeps the pivot floor.
+  - Every covariance matrix of order > 1 is kept at a condition number
+    of at most 10¹⁰ (eigenvalues floored). Close to a singular matrix,
+    rounding in log|C| made the log-likelihood appear to increase
+    without bound.
+  - A step that fails at full and half length is now Marquardt-damped,
+    (H + μ diag H)⁻¹g with μ = 10⁻³, 10⁻², …, instead of halved
+    further. Near-null directions of the AI matrix no longer shrink
+    the whole step to a few thousandths. On the 5-environment case
+    with a boundary estimate, 31 iterations instead of 500.
+  - If no AI or EM step keeps the log-likelihood, the iteration stops
+    (the maximum within rounding) instead of repeating the same point.
+  - A fit that ends on the boundary no longer fails while computing
+    `AIinv`: when the AI matrix is singular, its Moore–Penrose
+    pseudo-inverse is returned (zero sampling variance along the null
+    directions).
+
+### New
+
+- `reml(...; backend = :vspace)` (roadmap TODO-B2): REML in V-space,
+  V = Σ σ²_c D_c + Σ σ²_k Z_k K_k Z_k′ (n × n), as GCTA, HIBLUP and
+  LDAK do, for models whose random effects all have one component and
+  a dense K⁻¹ (genomic relationship matrices), with a `Homogeneous` or
+  `HetClasses` residual. `backend = :auto` now chooses it for such
+  models when n is at most twice the number of random levels and the
+  matrices take less than half the free memory. Each evaluation factors
+  and inverts V once (about n³ flops), whatever the number of kernels,
+  instead of a dense coefficient matrix of order p + Σ q_k. On the
+  benchmark's genomic cells (4 threads), at equal estimates and
+  log-likelihood, against `:sparse`, which `:auto` chose before:
+  - 5000 animals, one kernel: REML 3.8× faster (11 s), 2.6× less peak
+    memory;
+  - 5000 animals, three kernels (additive, dominance, epistatic): 15×
+    faster (25 s), 4.3× less memory;
+  - 10 000 animals, one kernel: 2.0× faster, 3.3× less memory.
+- Precompile workload (PrecompileTools). The first `reml` and `blup` in
+  a fresh process no longer compile for ~30 s: on a 2000-animal
+  pedigree, 3–4 s to the first fitted model instead of 35–40 s, and a
+  third less peak memory.
+
 ## v0.8.4 (2026-12-22)
 
 ### New
