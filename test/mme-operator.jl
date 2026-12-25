@@ -67,6 +67,53 @@
         @test_throws ArgumentError gibbs(y, X, [RandomEffect(Z, OpWrap(Ainv), 0.4)]; σ²e = 0.6, niter = 10, burnin = 0)
     end
 
+    @testset "several systems together (shared K⁻¹ product)" begin
+        dam = [d[i] == 0 ? rand(rng, 1:60) : d[i] for i in obs]
+        Zm = sparse(1:nobs, dam, 1.0, nobs, N)
+        K = CountOp(Ainv, Int[])                  # one operator shared by three systems
+        K2 = CountOp(Ainv, Int[])                 # a second object: its own product
+        y2 = randn(rng, nobs)
+        obs3 = sort(randperm(rng, N)[1:150])      # few records: converges at another pace
+        Z3 = sparse(1:150, obs3, 1.0, 150, N)
+        y3 = randn(rng, 150)
+        ms = [mme(y, X, [RandomEffect(Z, K, 0.4)]; σ²e = 0.6),
+              mme(y2, X, [RandomEffect([Z, Zm], K, [0.3 -0.05; -0.05 0.15])]; σ²e = 0.5),
+              mme(y3, ones(150, 1), [RandomEffect(Z3, K, 0.2)]; σ²e = 0.8),
+              mme(y2, X, [RandomEffect(Z, K2, 0.25)]; σ²e = 0.75)]
+        zero = [Int[], [2], Int[], Int[]]
+        x0 = [nothing, nothing, nothing, fill(0.1, length(ms[4].rhs))]
+        for crit in (:residual, :change), pc in (:block, :jacobi)
+            sep = [solve_mme(ms[s]; zero = zero[s], x0 = x0[s], precond = pc, criterion = crit,
+                             tol = 1e-10, info = true) for s in eachindex(ms)]
+            empty!(K.ncols); empty!(K2.ncols)
+            tog = solve_mme(ms; zero, x0, precond = pc, criterion = crit, tol = 1e-10, info = true)
+            @test length(tog) == 4
+            for s in eachindex(ms)
+                @test tog[s].converged
+                @test tog[s].iterations == sep[s].iterations
+                @test maximum(abs, tog[s].x - sep[s].x) <= 1e-12 * maximum(abs, sep[s].x)
+            end
+            @test all(tog[2].x[[2]] .== 0)
+            # one product of K per iteration, with the columns of the systems still iterating
+            its = [r.iterations for r in tog[1:3]]
+            @test length(K.ncols) == maximum(its) + 1
+            @test K.ncols[1] == 4                  # 1 + 2 + 1 columns
+            @test K.ncols[end] == sum(c for (c, i) in zip((1, 2, 1), its) if i == maximum(its))
+            @test length(K2.ncols) == tog[4].iterations + 1 && all(==(1), K2.ncols)
+        end
+        # plain solutions, defaults, one system, and the warning at maxiter
+        @test solve_mme(ms[1:1]; tol = 1e-10)[1] ≈ solve_mme(ms[1]; tol = 1e-10)
+        r = @test_logs (:warn, r"system 1.*maxiter") (:warn, r"system 2.*maxiter") solve_mme(ms[1:2]; maxiter = 2, info = true)
+        @test all(x -> !x.converged && x.iterations == 2, r)
+        @test isempty(solve_mme(MMEOperator[]))
+        @test_throws DimensionMismatch solve_mme(ms; zero = [Int[]])
+        @test_throws DimensionMismatch solve_mme(ms; x0 = [nothing])
+        @test_throws DimensionMismatch solve_mme(ms; x0 = [zeros(3), nothing, nothing, nothing])
+        @test_throws ArgumentError solve_mme(ms; method = :direct)
+        @test_throws ArgumentError solve_mme(ms; precond = :ilu)
+        @test_throws ArgumentError solve_mme(ms; criterion = :other)
+    end
+
     # with RelationshipMatrices' HinvAPYOperator (≥ 0.7.13)
     if isdefined(RelationshipMatrices, :hinv_apy_operator)
         @testset "ssGBLUP with HinvAPYOperator equals hinv_apy" begin
@@ -87,6 +134,13 @@
             xe = solve_mme(mme(y, X, [RandomEffect(Z, H, 0.4)]; σ²e = 0.6))
             xo = solve_mme(mme(y, X, [RandomEffect(Z, op, 0.4)]; σ²e = 0.6); tol = 1e-12)
             @test maximum(abs, xo - xe) < 1e-8
+            # two systems with the same operator, solved together
+            ms = [mme(y, X, [RandomEffect(Z, op, 0.4)]; σ²e = 0.6),
+                  mme(randn(rng, nobs), X, [RandomEffect(Z, op, 0.2)]; σ²e = 0.8)]
+            sep = [solve_mme(m; tol = 1e-10, info = true) for m in ms]
+            tog = solve_mme(ms; tol = 1e-10, info = true)
+            @test [r.iterations for r in tog] == [r.iterations for r in sep]
+            @test all(maximum(abs, t.x - r.x) <= 1e-8 * maximum(abs, r.x) for (t, r) in zip(tog, sep))
         end
     end
 end

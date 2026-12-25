@@ -17,6 +17,15 @@ Base.size(o::OpWrap, d::Integer...) = size(o.K, d...)
 LinearAlgebra.mul!(Y::AbstractVecOrMat, o::OpWrap, X::AbstractVecOrMat) = mul!(Y, o.K, X)
 LinearAlgebra.diag(o::OpWrap) = diag(o.K)
 
+# An operator that records the number of columns of every product
+struct CountOp
+    K::SparseMatrixCSC{Float64,Int}
+    ncols::Vector{Int}
+end
+Base.size(o::CountOp, d::Integer...) = size(o.K, d...)
+LinearAlgebra.mul!(Y::AbstractVecOrMat, o::CountOp, X::AbstractVecOrMat) = (push!(o.ncols, size(X, 2)); mul!(Y, o.K, X))
+LinearAlgebra.diag(o::CountOp) = diag(o.K)
+
 # A⁻¹ from RelationshipMatrices for parent vectors
 ainv_ref(s, d) = Matrix(ainv(DataFrame(sire = s, dam = d)))
 

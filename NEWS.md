@@ -1,5 +1,21 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### Added
+
+- `solve_mme(ms::AbstractVector{<:MMEOperator})` solves several
+  matrix-free mixed-model equations together.
+  - Each system has its own PCG iteration and convergence test.
+  - In every iteration, each operator K⁻¹ (the same object) is applied
+    once, to the columns of all systems still iterating. For an
+    operator limited by memory bandwidth, such as
+    `RelationshipMatrices.HinvAPYOperator`, several columns cost little
+    more than one.
+  - Keywords as for one system; `zero` and `x0` take one entry per
+    system. Results equal separate solves to rounding.
+  - `solve_mme(m::MMEOperator)` is unchanged.
+
 ## v0.8.5 (2026-12-24)
 
 ### Fixed
