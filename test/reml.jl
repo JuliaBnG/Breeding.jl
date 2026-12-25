@@ -301,3 +301,43 @@ end
         @test r.logL ≥ rem.logL - 1e-3
     end
 end
+
+@testset "REML: a single variance component at 0 (Cholesky scale)" begin
+    # Kernel G and its Hadamard square GG, y simulated from G only; with
+    # these designs the REML estimate of the GG variance is 0. The data
+    # come from an explicit LCG, so they do not depend on the RNG streams
+    # of the Julia version. Breeding 0.8.6 took 100–378 AI iterations here
+    # (the AI element of the log pivot, 4σ⁴AI_σσ, was swamped by the
+    # modification τI, and steps shrank with σ²); the fit must reach the
+    # boundary quickly and equal the model without GG.
+    function design(seed; q = 300, m = 500)
+        lcg = Ref(UInt32(seed))
+        unif() = (lcg[] = lcg[] * 0x0019660d + 0x3c6ef35f; (lcg[] + 0.5) / 2.0^32)
+        nrm() = sqrt(-2log(unif())) * cospi(2unif())
+        p = [0.1 + 0.8unif() for _ in 1:m]
+        M = [Float64((unif() < p[j]) + (unif() < p[j])) for i in 1:q, j in 1:m]
+        Mc = M .- sum(M; dims = 1) ./ q
+        G = Mc * Mc' ./ m
+        G = 0.95 .* G ./ (sum(diag(G)) / q) + 0.05I
+        GG = G .^ 2
+        GG = 0.95 .* GG ./ (sum(diag(GG)) / q) + 0.05I
+        u = cholesky(Symmetric(G)).L * [nrm() for _ in 1:q] .* sqrt(2.0)
+        grp = [1 + (i % 3) for i in 1:q]
+        y = [5.0 + grp[i] + u[i] + 2nrm() for i in 1:q]
+        inv2(K) = (Ki = inv(Symmetric(K)); Matrix((Ki + Ki') / 2))
+        y, grp, inv2(G), inv2(GG)
+    end
+    for seed in (2, 4, 10)
+        y, grp, gi, ggi = design(seed)
+        X, _ = incidence(grp)
+        Z = incidence(collect(1:length(y)), length(y))
+        r = reml(y, X, [RandomEffect(Z, gi, 1.0), RandomEffect(Z, ggi, 1.0)];
+                 σ²e = 3.0, param = :cholesky, maxiter = 500)
+        r1 = reml(y, X, [RandomEffect(Z, gi, 1.0)]; σ²e = 3.0, param = :cholesky)
+        @test r.iterations ≤ 30
+        @test r.G0[2][1] < 1e-8 * r.G0[1][1]
+        @test r.logL ≈ r1.logL atol = 1e-6
+        @test r.G0[1][1] ≈ r1.G0[1][1] rtol = 1e-5
+        @test r.σ²e ≈ r1.σ²e rtol = 1e-5
+    end
+end
