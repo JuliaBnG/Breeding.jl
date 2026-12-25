@@ -1,5 +1,31 @@
 # Breeding.jl release notes
 
+## v0.8.7 (2026-12-25)
+
+### Fixed
+
+- `reml` (AI, `param = :cholesky`): a single variance component whose
+  estimate is 0 no longer creeps towards the boundary for tens or
+  hundreds of iterations.
+  - The AI element of its log Cholesky pivot is 4σ⁴AI_σσ. Near 0 it
+    was swamped by the modification τI of the AI matrix, so each step
+    shrank in proportion to σ². In the benchmark's genomic
+    G + D + G#G model, with σ²(G#G) at 0, 0.8.5 and 0.8.6 took 29–201
+    iterations; 0.8.4 took 11–201.
+  - The rows of single variance components are now scaled by
+    √H_ii before τ is added (τ is applied to D^-½HD^-½ on them, then
+    scaled back).
+  - Their step elements are clamped to ±`maxstep` before the whole
+    step is scaled down. Before, one variance heading for 0 scaled down
+    the step of every other parameter, which then stopped moving, and
+    the convergence test on the change in θ could stop early.
+  - With the fix, the same fits take 9–12 iterations, with the same or
+    a slightly higher log-likelihood (≤ 3e-6). Models without single
+    variance components (unstructured G, residual variances) are
+    unchanged.
+- Not fixed: a residual variance going to 0 (e.g. one record per
+  animal and a kernel with an identity part) still converges slowly.
+
 ## v0.8.6 (2026-12-25)
 
 ### Added
