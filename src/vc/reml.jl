@@ -346,7 +346,10 @@ all of them. The residual structure is a [`MultiTrait`](@ref).
   G_{0k}^{-1} \\otimes I)\\hat u_k`` for ``G_{0k}``). The AI matrix is
   made safely positive definite by adding ``\\tau I``, ``\\tau = \\max(0,
   \\delta - \\lambda_{min})``, ``\\delta = 3 \\times 10^{-6}\\lambda_{max}``
-  (WOMBAT's default modification). A step must not decrease the
+  (WOMBAT's default modification); with `param = :cholesky`, the rows of
+  single variance components (log Cholesky pivots, whose AI elements
+  vanish as the variance goes to 0) are scaled by ``\\sqrt{H_{ii}}`` first,
+  so that ``\\tau`` does not swamp them. A step must not decrease the
   log-likelihood; otherwise half of it is tried, then up to `maxhalve`
   Marquardt-damped steps ``(H + \\mu\\operatorname{diag}H)^{-1}g``, ``\\mu =
   10^{-3}, 10^{-2}, \\ldots``, which turn towards scaled gradient ascent in
@@ -383,7 +386,8 @@ diagonals, and ``\\operatorname{atanh}\\rho`` for AR1 correlations,
 which keeps every iterate in the parameter space.
 The average information is computed on the covariance scale and
 transformed with the Jacobian (as in WOMBAT). With `:cholesky`, no
-element of a step may exceed `maxstep` (the step is scaled down), and
+element of a step may exceed `maxstep` (the elements of single variance
+components are clamped, then the whole step is scaled down), and
 every Cholesky pivot is kept at least ``10^{-4}`` times the largest
 pivot of its matrix, so that estimates on the boundary of the parameter
 space remain numerically positive definite. With either `param`, every
@@ -550,11 +554,39 @@ function _project(θ, θ0, cons)
 end
 
 # WOMBAT's default modification of the AI matrix: add τI so that the
-# smallest eigenvalue is at least 3e-6 times the largest
-function _modify_ai(A)
-    λ = eigvals(Symmetric(Matrix(A)))
+# smallest eigenvalue is at least 3e-6 times the largest. With `scaled`
+# (a mask of parameters), those rows and columns are first divided by
+# √A_ii and τ is added on that scale, i.e. A + τD with D = diag(A_ii) on
+# them (1 elsewhere): a parameter whose AI element is tiny only because
+# of its scale (the log Cholesky pivot of a variance near 0, element
+# 4σ⁴AI_σσ) is then not swamped by τ, which would shrink its step in
+# proportion to σ² and make the iterate creep towards the boundary.
+function _modify_ai(A, scaled = nothing)
+    M = Matrix(A)
+    if scaled === nothing || !any(scaled)
+        λ = eigvals(Symmetric(M))
+        τ = max(0.0, 3e-6 * λ[end] - λ[1])
+        return Symmetric(M + τ * I)
+    end
+    d = diag(M)
+    lo = 1e-300 * max(maximum(d), floatmin())
+    s = [m ? sqrt(max(d[i], lo)) : 1.0 for (i, m) in enumerate(scaled)]
+    λ = eigvals(Symmetric(M ./ (s * s')))
     τ = max(0.0, 3e-6 * λ[end] - λ[1])
-    Symmetric(Matrix(A) + τ * I)
+    Symmetric(M + τ * Diagonal(s .^ 2))
+end
+
+# parameters of the Cholesky-scale step that are the log pivot of a 1 × 1
+# random-effect covariance (a single variance component; residual
+# log-variances excluded)
+function _scalar_pivots(np, dims, logv)
+    mask = falses(np)
+    k = 0
+    for (m, lv) in zip(dims, logv)
+        m == 1 && !lv && (mask[k+1] = true)
+        k += m * (m + 1) ÷ 2
+    end
+    mask
 end
 
 # increase in log L expected from a (modified) AI step: ½ g′H⁻¹g
@@ -594,10 +626,16 @@ function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
         g, H = J' * ev.grad, J' * ev.AI * J
         cand = s -> _from_phi(_floor_phi!(φ + s, dims, logv), dims, logv)
     end
-    Hm = Matrix(_modify_ai(H))
     cap = param == :cholesky && K === nothing
+    sp = cap ? _scalar_pivots(length(g), dims, logv) : nothing
+    Hm = Matrix(_modify_ai(H, sp))
     function attempt(s)
-        if cap                                     # no element of a step beyond maxstep
+        # no element of a step beyond maxstep: the log pivots of single
+        # variances are clamped one by one (a variance heading for 0 takes
+        # a large step there, which would otherwise scale down, and so
+        # freeze, all the others); then the whole step is scaled down
+        if cap
+            any(sp) && (s = copy(s); s[sp] .= clamp.(s[sp], -maxstep, maxstep))
             b = maximum(abs, s; init = 0.0)
             b > maxstep && (s = s .* (maxstep / b))
         end
