@@ -90,6 +90,24 @@ r = solve_mme(m; x0 = previous, tol = 1e-8, info = true)   # (x, iterations, con
 `m × m` block per level of each random effect. A solve that stops at
 `maxiter` without converging gives a warning.
 
+Several evaluations that share one operator, such as the single-trait
+and direct–maternal evaluations of a breeding programme with the same
+``H^{-1}``, can be solved together. Pass a vector of
+[`MMEOperator`](@ref)s:
+
+```julia
+ms = [mme(y1, X1, [RandomEffect(Z1, op, σ²a1)]; σ²e = σ²e1),
+      mme(y2, X2, [RandomEffect([Z2, Zm2], op, G0)]; σ²e = σ²e2)]
+rs = solve_mme(ms; x0 = [prev1, prev2], tol = 1e-8, info = true)
+```
+
+Each system keeps its own PCG iteration and convergence test. The
+product is shared: in every iteration, `op` is applied once to the
+columns of all systems still iterating. A product that is limited by
+memory bandwidth, as that of `HinvAPYOperator` is, costs little more
+for several columns than for one. The solutions equal those of
+separate solves to rounding.
+
 ---
 
 ## Iteration-on-Data (IOD)

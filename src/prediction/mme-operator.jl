@@ -155,3 +155,164 @@ function solve_mme(
     ok || @warn "solve_mme: PCG stopped at maxiter = $maxiter without converging (criterion $conv ≥ tol = $tol)"
     return info ? (x = x, iterations = it, conv = conv, converged = ok) : x
 end
+
+# ---------------------------------------------------------------------------
+# Several systems solved together: one product per K⁻¹ and iteration.
+
+# PCG state of one system of `solve_mme(ms::AbstractVector{<:MMEOperator})`.
+mutable struct _PCGState
+    mask::BitVector
+    P::BlockJacobi
+    b::Vector{Float64}
+    x::Vector{Float64}
+    xold::Vector{Float64}
+    e::Vector{Float64}
+    z::Vector{Float64}
+    d::Vector{Float64}
+    v::Vector{Float64}
+    nb::Float64
+    ez::Float64
+    conv::Float64
+    it::Int
+    done::Bool
+end
+
+# v_s = C_s d_s for the active systems. The operator columns of all active
+# systems that share a K⁻¹ (the same object) are gathered into one matrix and
+# multiplied in one call, then added to each system as in `_mme_mul!`.
+function _mme_mul_multi!(ms, st, active, Ks, bufs)
+    for s in active
+        _symspmul!(st[s].v, ms[s].lhs, st[s].d)
+    end
+    for K in Ks
+        cols = [(s, o) for s in active for o in ms[s].ops if o.K === K]
+        isempty(cols) && continue
+        q = first(cols)[2].q
+        nc = sum(o.m for (_, o) in cols)
+        X, Y = get!(() -> (zeros(q, nc), zeros(q, nc)), bufs, (objectid(K), nc))
+        c = 0
+        for (s, o) in cols
+            X[:, (c+1):(c+o.m)] .= reshape(view(st[s].d, o.rng), o.q, o.m)
+            c += o.m
+        end
+        mul!(Y, K, X)
+        c = 0
+        for (s, o) in cols
+            Yo = view(Y, :, (c+1):(c+o.m))
+            vv = reshape(view(st[s].v, o.rng), o.q, o.m)
+            o.m == 1 ? (vv .+= o.Gi[1] .* Yo) : mul!(vv, Yo, o.Gi, 1.0, 1.0)
+            c += o.m
+        end
+    end
+    for s in active
+        st[s].v[st[s].mask] .= 0.0
+    end
+    return nothing
+end
+
+_resid(r::_PCGState) = r.nb == 0 ? norm(r.e) : norm(r.e) / r.nb
+
+"""
+    solve_mme(ms::AbstractVector{<:MMEOperator}; zero = nothing, method = :pcg,
+              precond = :block, x0 = nothing, tol = 1e-8, maxiter = 10_000,
+              criterion = :residual, info = false)
+
+Solve several matrix-free mixed-model equations together, e.g. the
+single- and multi-trait evaluations of a breeding programme that share
+one ``\\mathbf{H}^{-1}``. Each system has its own PCG iteration and
+convergence test, exactly as in `solve_mme(m::MMEOperator)`; what is
+shared is the product: in every iteration, the columns of all systems
+still iterating that use the same ``\\mathbf{K}^{-1}`` (the same object,
+`===`) are multiplied by it in one call. For an operator whose product is
+limited by memory bandwidth, such as `RelationshipMatrices.HinvAPYOperator`,
+a product with several columns costs little more than one. A system that
+has converged drops out.
+
+- `zero`: `nothing`, or one vector of constrained equations per system.
+- `x0`: `nothing`, or one starting vector (or `nothing`) per system.
+- The other keywords apply to every system.
+
+Returns a vector with one result per system, as `solve_mme(m)` would
+return it. The solutions equal those of separate solves to rounding (the
+order of operations inside a multi-column product of `K` may differ from
+that of a one-column product).
+"""
+function solve_mme(
+    ms::AbstractVector{<:MMEOperator};
+    zero = nothing,
+    method::Symbol = :pcg,
+    precond::Symbol = :block,
+    x0 = nothing,
+    tol::Real = 1e-8,
+    maxiter::Integer = 10_000,
+    criterion::Symbol = :residual,
+    info::Bool = false,
+)
+    method == :pcg || throw(ArgumentError("an MMEOperator is solved by method = :pcg only"))
+    precond in (:block, :jacobi) || throw(ArgumentError("precond must be :block or :jacobi"))
+    criterion in (:residual, :change) || throw(ArgumentError("criterion must be :residual or :change"))
+    ns = length(ms)
+    zero === nothing || length(zero) == ns ||
+        throw(DimensionMismatch("zero needs one vector per system ($ns)"))
+    x0 === nothing || length(x0) == ns ||
+        throw(DimensionMismatch("x0 needs one vector (or nothing) per system ($ns)"))
+    st = Vector{_PCGState}(undef, ns)
+    for s in 1:ns
+        m = ms[s]
+        n = length(m.rhs)
+        mask = falses(n)
+        zero === nothing || (mask[collect(Int, zero[s])] .= true)
+        P = _block_jacobi(m, mask, precond)
+        b = copy(m.rhs)
+        b[mask] .= 0.0
+        xs = x0 === nothing || x0[s] === nothing ? zeros(n) : Vector{Float64}(x0[s])
+        length(xs) == n || throw(DimensionMismatch("x0[$s] must have length $n"))
+        xs[mask] .= 0.0
+        st[s] = _PCGState(mask, P, b, xs, copy(xs), similar(xs), similar(xs), similar(xs),
+                          similar(xs), norm(b), 0.0, Inf, 0, false)
+    end
+    Ks = unique(o -> objectid(o.K), (o for m in ms for o in m.ops))
+    Ks = [o.K for o in Ks]
+    bufs = Dict{Tuple{UInt,Int},Tuple{Matrix{Float64},Matrix{Float64}}}()
+    # initial residuals: e = b − C x
+    for r in st
+        copyto!(r.d, r.x)
+    end
+    _mme_mul_multi!(ms, st, 1:ns, Ks, bufs)
+    for r in st
+        @. r.e = r.b - r.v
+        r.P(r.z, r.e)
+        copyto!(r.d, r.z)
+        r.ez = dot(r.e, r.z)
+        r.conv = _resid(r)
+        r.done = r.conv < tol
+    end
+    while true
+        active = [s for s in 1:ns if !st[s].done && st[s].it < maxiter]
+        isempty(active) && break
+        _mme_mul_multi!(ms, st, active, Ks, bufs)
+        for s in active
+            r = st[s]
+            r.it += 1
+            w = r.ez / dot(r.d, r.v)
+            copyto!(r.xold, r.x)
+            @. r.x += w * r.d
+            @. r.e -= w * r.v
+            r.conv = criterion == :change ? _conv(r.x, r.xold) : _resid(r)
+            if r.conv < tol
+                r.done = true
+                continue
+            end
+            r.P(r.z, r.e)
+            ez_new = dot(r.e, r.z)
+            β = ez_new / r.ez
+            r.ez = ez_new
+            @. r.d = r.z + β * r.d
+        end
+    end
+    for (s, r) in enumerate(st)
+        r.done || @warn "solve_mme: system $s, PCG stopped at maxiter = $maxiter without converging (criterion $(r.conv) ≥ tol = $tol)"
+    end
+    return info ? [(x = r.x, iterations = r.it, conv = r.conv, converged = r.done) for r in st] :
+           [r.x for r in st]
+end
