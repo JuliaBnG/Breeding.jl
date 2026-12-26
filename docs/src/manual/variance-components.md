@@ -155,9 +155,13 @@ r.Λ[1], r.ψ[1]        # loadings (E × 2, Λ[1, 2] = 0) and specific variances
 r.G0[1]               # Λ Λ′ + diag(ψ)
 ```
 
-Specific variances at the boundary (Heywood cases) are kept at
-``10^{-8}`` times the largest variance of ``\mathbf{G}_0``, or can be
-fixed at 0 (`FactorAnalytic(2; zero = [4])`), as ASReml and Echidna do.
+Specific variances at the boundary (Heywood cases) are fixed at 0
+automatically, as ASReml and Echidna do: a ``\psi_j`` that stays at its
+floor (``10^{-8}`` times the largest variance of ``\mathbf{G}_0``) for two
+iterates, with a non-positive score there, is set to 0 and the fit goes
+on in the extended equations below; at convergence it is released again
+if the log-likelihood would increase. `zero = [4]` fixes ``\psi_4`` at 0
+from the start, `autozero = false` leaves it at the floor.
 A reduced-rank matrix ``\mathbf{G}_0 = \boldsymbol{\Lambda}\boldsymbol{\Lambda}'``
 (the leading principal components, WOMBAT's `PC` models) is
 [`ReducedRank`](@ref)`(k)`. Both are fitted through the extended

@@ -435,7 +435,8 @@ end
     @test rz.ψ[1][[1, 3]] == [0.0, 0.0] && all(rz.ψ[1][[2, 4, 5]] .> 0)
     @test rr2.logL ≤ rz.logL + 1e-6
     @test rz.logL ≤ r2.logL + 1e-6
-    @test size(rz.AIinv, 1) == 5 + 9 + 3
+    @test size(rz.AIinv, 1) == size(rz.history, 1) == 5 + 9 + 5         # every ψ, 0 rows where fixed
+    @test all(rz.AIinv[5+9+1, :] .== 0) && all(rz.AIinv[:, 5+9+3] .== 0) && all(rz.history[5+9+3, :] .== 0)
     # full rank: the Cholesky factor, the same maximum as unstructured
     rr5 = reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(5)], maxiter = 500)
     @test rr5.logL ≈ ru.logL atol = 1e-5
@@ -449,4 +450,25 @@ end
     @test_throws ArgumentError reml(y, X, eff; residual = res, structure = [FactorAnalytic(1)])   # :natural
     @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(5)])
     @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(4)])  # 5·4−6+5 > 15
+
+    # Heywood case (true ψ₂ = 0): with autozero, ψ₂ is fixed at 0 once at
+    # its floor; the same maximum as with ψ₂ fixed at 0 from the start, at
+    # least that reached with ψ₂ left at the floor (which creeps). (`met`
+    # assigns the testset's y and X: run last.)
+    ψh = [0.4, 0.0, 0.3, 0.5, 0.7]
+    yh, Xh, Zh, resh = met(Xoshiro(13), Λt, ψh, 300)
+    effh = [RandomEffect(Zh, I, G0)]
+    ha = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2)])
+    hn = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2; autozero = false)])
+    hz = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2; zero = [2])])
+    @test hn.ψ[1][2] < 1e-6 * maximum(diag(hn.G0[1]))         # on the boundary
+    @test ha.ψ[1][2] == 0 && all(ha.ψ[1][[1, 3, 4, 5]] .> 0)
+    @test all(diff(ha.logLs) .≥ -1e-6)
+    @test ha.logL ≥ hn.logL - 1e-6
+    @test ha.logL - hn.logL < 1e-3
+    @test ha.logL ≈ hz.logL atol = 1e-5
+    @test ha.G0[1] ≈ hz.G0[1] rtol = 1e-3
+    @test size(ha.AIinv, 1) == size(ha.history, 1) == size(hn.AIinv, 1) == 5 + 14
+    @test all(ha.AIinv[5+9+2, :] .== 0) && ha.history[5+9+2, end] == 0
+    @test ha.iterations < 200 && ha.iterations ≤ hn.iterations
 end

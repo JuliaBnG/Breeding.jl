@@ -40,6 +40,19 @@
     −24607.513, −24282.018), in 17–38 iterations (WOMBAT stopped at
     its 520-round limit for three of them); FA2 with the floored ψ fixed
     at 0 reaches the same log L in 8–12 iterations instead of 17–30.
+- `reml`: a specific variance of a `FactorAnalytic` matrix that stays at
+  its floor is fixed at 0 automatically (`autozero = true`, default;
+  TODO-B3).
+  - Switched after two iterates at the floor with ∂log L/∂ψ_j ≤ 0; the
+    fit continues in the extended equations. At convergence each such
+    ψ_j is evaluated at the floor again and released (once) if
+    ½g²/H > 1e-6.
+  - `AIinv` and `history` now hold every ψ of a factor-analytic matrix,
+    with zero rows for those fixed at 0 (by `zero` or `autozero`).
+  - Simulated trials (FA2, 5 and 15 environments, 3 replicates; FA3):
+    the same log L as with ψ left at the floor, in 13–23 iterations
+    instead of 17–30 where a ψ is at the boundary, and 131 instead of
+    483 for an FA3 fit whose ψ crept at the floor.
 
 ## v0.8.8 (2026-12-27)
 

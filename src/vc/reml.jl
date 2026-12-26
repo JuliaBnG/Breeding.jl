@@ -158,8 +158,8 @@ function _rblocks(r::MultiTrait, n)
 end
 
 """
-    FactorAnalytic(k; zero = Int[], extended = false)
-    FactorAnalytic(Λ, ψ; zero = Int[], extended = false)
+    FactorAnalytic(k; zero = Int[], extended = false, autozero = true)
+    FactorAnalytic(Λ, ψ; zero = Int[], extended = false, autozero = true)
 
 Factor-analytic structure ``\\mathrm{FA}_k`` for the covariance matrix
 of a random effect with ``m`` components, for the `structure` keyword
@@ -187,6 +187,16 @@ with common factors ``f \\sim N(0, I_k \\otimes K)`` and specific effects
 ``\\delta_j \\sim N(0, \\psi_j K)`` for the ``\\psi_j > 0`` only, so that
 ``G_0^{-1}`` is never formed and ``G_0`` may be singular. See also
 [`ReducedRank`](@ref).
+
+With `autozero` (default), a ``\\psi_j`` that stays at its floor
+(``10^{-8}`` times the largest variance of ``G_0``) for two iterates,
+with ``\\partial \\log L/\\partial\\psi_j \\le 0`` there, is fixed at 0 and the
+iteration continues in the extended equations (not for an effect with
+an [`AR1xAR1`](@ref) `Kinv`). At convergence every ``\\psi_j`` so fixed is
+checked again at the floor: if the log-likelihood would increase by more
+than ``10^{-6}`` (``\\tfrac12 g_j^2/H_{jj}``, from the score and average
+information of ``\\psi_j``), it is released and the iteration resumes; a
+``\\psi_j`` is released at most once.
 """
 struct FactorAnalytic
     k::Int
@@ -194,11 +204,13 @@ struct FactorAnalytic
     ψ::Union{Nothing,Vector{Float64}}
     zero::Vector{Int}
     extended::Bool
-    function FactorAnalytic(k::Integer; zero = Int[], extended::Bool = false)
+    autozero::Bool
+    function FactorAnalytic(k::Integer; zero = Int[], extended::Bool = false, autozero::Bool = true)
         k ≥ 1 || throw(ArgumentError("FactorAnalytic needs k ≥ 1"))
-        new(Int(k), nothing, nothing, sort!(unique(collect(Int, zero))), extended)
+        new(Int(k), nothing, nothing, sort!(unique(collect(Int, zero))), extended, autozero)
     end
-    function FactorAnalytic(Λ::AbstractMatrix{<:Real}, ψ::AbstractVector{<:Real}; zero = Int[], extended::Bool = false)
+    function FactorAnalytic(Λ::AbstractMatrix{<:Real}, ψ::AbstractVector{<:Real}; zero = Int[], extended::Bool = false,
+                            autozero::Bool = true)
         m, k = size(Λ)
         1 ≤ k < m || throw(ArgumentError("Λ must be m × k with 1 ≤ k < m"))
         length(ψ) == m || throw(ArgumentError("ψ must have $m elements"))
@@ -207,7 +219,7 @@ struct FactorAnalytic
         all(ψ[j] > 0 for j in 1:m if !(j in z)) || throw(ArgumentError("specific variances must be positive"))
         all(Λ[i, j] == 0 for j in 1:k for i in 1:j-1) ||
             throw(ArgumentError("Λ must be 0 above the diagonal (Λ[i, j] = 0 for j > i)"))
-        new(k, Matrix{Float64}(Λ), Vector{Float64}(ψ), z, extended)
+        new(k, Matrix{Float64}(Λ), Vector{Float64}(ψ), z, extended, autozero)
     end
 end
 
@@ -272,7 +284,9 @@ Output of [`reml`](@ref), all at the returned estimates:
   (empty for the others; `ψ` has every component, 0 where fixed at 0
   and for reduced rank). In `AIinv` and `history` such an effect has, in
   place of the lower triangle of its `G0`, its free loadings (the lower
-  trapezoid of `Λ`, by columns), then the estimated `ψ`.
+  trapezoid of `Λ`, by columns), then, for a factor-analytic one, all
+  ``m`` elements of `ψ` (those fixed at 0, given in `zero` or by
+  `autozero`, with zero rows and columns in `AIinv`).
 """
 struct REMLResult
     σ²e::Float64
@@ -311,6 +325,7 @@ struct _Blk
     k::Int
     J::Union{Nothing,Vector{Int}}
 end
+Base.:(==)(a::_Blk, b::_Blk) = a.k == b.k && a.J == b.J
 
 # lower-triangle index pairs of an m × m covariance matrix
 _vech(m) = [(i, j) for j in 1:m for i in j:m]
@@ -666,8 +681,9 @@ the log-likelihood, the iteration stops). A factor-analytic ``G_0`` with
 every ``\\psi_j`` estimated is by default fitted through ``G_0^{-1}``,
 with the gradient and AI matrix of ``G_0`` transformed by ``\\partial
 G_0/\\partial(\\Lambda, \\log\\psi)``, every ``\\psi_j`` kept at least
-``10^{-8}`` times the largest variance of its ``G_0`` (a ``\\psi_j`` on the
-boundary is returned at that floor). Reduced-rank matrices, factor-analytic
+``10^{-8}`` times the largest variance of its ``G_0``; with `autozero`
+(default) a ``\\psi_j`` that stays there is then fixed at 0 and the fit
+continues in the extended equations (see [`FactorAnalytic`](@ref)). Reduced-rank matrices, factor-analytic
 ones with ``\\psi_j`` fixed at 0 (`zero`) and those with `extended = true`
 are fitted through the extended mixed-model equations (Thompson et al.,
 2003; Meyer, 2009): ``u = (\\Lambda \\otimes I)f + \\delta`` with common
@@ -783,24 +799,48 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     ctx = (; yv, X, zero, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk, fa)
 
     ev = _reml_eval(ctx, θ; full = true)
-    hist = [θ]
+    # automatic ψ_j = 0 (FactorAnalytic autozero): the layout of AIinv and
+    # history (`fac`: every ψ of a factor-analytic matrix), and per matrix
+    # the ψ fixed by the user and by autozero
+    fac = _fa_layout(structure, fa, nR)
+    az = _az_setup(structure, effects, fa, nR)
+    hist = [_reparam(θ, dims, fa, fac)]
     logLs = [ev.logL]
     steps = Float64[]
     it = 0
-    while it < maxiter
-        θn, λ = method == :em ? (_em_pars(ev, θ, dims), 0.0) :
-                _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
-        λ < 0 && break                      # no step keeps the log-likelihood: stop at θ
-        evn = _reml_eval(ctx, θn; full = true)
-        conv = maximum(abs, θn - θ) < tol * max(1, maximum(abs, θ)) ||
-               (ltol !== nothing && λ > 0 && evn.logL - ev.logL < ltol &&
-                (ntol === nothing || _gain(evn, θn, ctx, param) < ntol))
-        θ, ev = θn, evn
-        push!(hist, θ)
-        push!(logLs, ev.logL)
-        push!(steps, λ)
-        it += 1
-        conv && break
+    while true
+        while it < maxiter
+            θn, λ = method == :em ? (_em_pars(ev, θ, dims), 0.0) :
+                    _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
+            λ < 0 && break                      # no step keeps the log-likelihood: stop at θ
+            evn = _reml_eval(ctx, θn; full = true)
+            conv = maximum(abs, θn - θ) < tol * max(1, maximum(abs, θ)) ||
+                   (ltol !== nothing && λ > 0 && evn.logL - ev.logL < ltol &&
+                    (ntol === nothing || _gain(evn, θn, ctx, param) < ntol))
+            θ, ev = θn, evn
+            it += 1
+            if az !== nothing && _az_count!(az, θ, ev, dims, fa)
+                # ψ_j at the floor: fix them at 0 and go on in the extended
+                # equations (this iterate is recorded after the switch)
+                fan = _az_fa(az, dims)
+                θ = _reparam(θ, dims, fa, fan)
+                fa = fan
+                ctx = merge(ctx, (; fa))
+                ev = _reml_eval(ctx, θ; full = true)
+                conv = false
+            end
+            push!(hist, _reparam(θ, dims, fa, fac))
+            push!(logLs, ev.logL)
+            push!(steps, λ)
+            conv && break
+        end
+        (az === nothing || it ≥ maxiter) && break
+        # release a ψ_j fixed by autozero if the likelihood increases from 0
+        r = _az_release!(az, ctx, θ, dims, fa)
+        r === nothing && break
+        θ, fa = r
+        ctx = merge(ctx, (; fa))
+        ev = _reml_eval(ctx, θ; full = true)
     end
     mats = _unpack(θ, dims, fa)
     R = mats[1:nR]
@@ -808,6 +848,10 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     Jn = _jacobian_nat(θ, dims, fa)
     AIinv = K !== nothing ? K * _aiinv(K' * ev.AI * K) * K' :
             Jn !== nothing ? _aiinv(Jn' * ev.AI * Jn) : _aiinv(ev.AI)
+    if fa !== fac                            # every ψ (0 rows where fixed at 0)
+        M = _reparam_matrix(length(θ), dims, fa, fac)
+        AIinv = M * AIinv * M'
+    end
     Λs, ψs = _fa_result(θ, dims, fa, nR)
     REMLResult(hom ? R[1][1, 1] : NaN, mats[nR+1:end], ev.logL, AIinv, reduce(hcat, hist), logLs, it,
                ev.x, θ[1:nθR], steps, R, θ[_ncov(dims, fa)+1:end], Λs, ψs)
@@ -891,6 +935,146 @@ function _fa_result(θ, dims, fa, nR)
         k += np
     end
     Λs, ψs
+end
+
+# θ of structures `from` in the layout of `to` (same matrices and
+# factors; ψ_j absent in one of them are 0 or dropped)
+function _reparam(θ, dims, from, to)
+    from === to && return copy(θ)
+    out = Float64[]
+    k = 0
+    for (b, m) in enumerate(dims)
+        np = _bnp(from, b, m)
+        v = θ[k+1:k+np]
+        kf = _kfa(from, b)
+        if kf > 0 && _jfa(from, b) != _jfa(to, b)
+            Λ, ψ = _fa_parts(v, m, kf, _npsi(from, b, m))
+            ψf = _psifull(ψ, _jfa(from, b), m)
+            J = _jfa(to, b)
+            v = _fa_pars(Λ, J === nothing ? ψf : ψf[J])
+        end
+        append!(out, v)
+        k += np
+    end
+    append!(out, θ[k+1:end])
+end
+
+# the (linear) map of _reparam as a matrix
+_reparam_matrix(n, dims, from, to) =
+    reduce(hcat, [_reparam((e = zeros(n); e[i] = 1.0; e), dims, from, to) for i in 1:n])
+
+# layout of AIinv and history: every ψ of a factor-analytic matrix
+function _fa_layout(structure, fa, nR)
+    fa === nothing && return nothing
+    out = [b > nR && x.k > 0 && x.J !== nothing && structure[b-nR] isa FactorAnalytic ? _Blk(x.k, nothing) : x
+           for (b, x) in enumerate(fa)]
+    out == fa ? fa : out
+end
+
+# autozero bookkeeping: for every matrix, whether autozero applies, the ψ
+# fixed by the user (`zero`) and by autozero, those released (never fixed
+# again), the extended option, the count of successive iterates at the
+# floor per ψ_j, and the structures at the start (`fa0`)
+function _az_setup(structure, effects, fa, nR)
+    fa === nothing && return nothing
+    nb = length(fa)
+    on = falses(nb)
+    for (e, s) in enumerate(structure)
+        on[nR+e] = s isa FactorAnalytic && s.autozero && !(effects[e].Kinv isa AR1xAR1)
+    end
+    any(on) || return nothing
+    m(e) = ncomponents(effects[e])
+    user = [b > nR && structure[b-nR] isa FactorAnalytic ? copy(structure[b-nR].zero) : Int[] for b in 1:nb]
+    ext = [b > nR && structure[b-nR] isa FactorAnalytic && structure[b-nR].extended for b in 1:nb]
+    cnt = [b > nR ? zeros(Int, m(b - nR)) : Int[] for b in 1:nb]
+    (; on, user, auto = [Int[] for _ in 1:nb], released = [Int[] for _ in 1:nb], ext, cnt, fa0 = fa)
+end
+
+# the structure of matrix b of order m with ψ_j = 0 for j in `z`
+_az_blk(k, m, z, ext) = _Blk(k, ext || !isempty(z) ? setdiff(1:m, z) : nothing)
+_az_fa(az, dims) = [az.on[b] ? _az_blk(x.k, dims[b], sort!(union(az.user[b], az.auto[b])), az.ext[b]) : x
+                    for (b, x) in enumerate(az.fa0)]
+
+# floor of ψ (as in _floor_phi!, rel = 1e-4) and position of ∂logL/∂ψ_j in
+# the gradient of _reml_eval (covariance scale: vech of G₀ through G₀⁻¹,
+# loadings and ψ_J in the extended equations)
+function _psi_floor(θ, dims, fa, b)
+    k = sum(_bnp(fa, a, dims[a]) for a in 1:b-1; init = 0)
+    m = dims[b]
+    Λ, ψ = _fa_parts(θ[k+1:k+_bnp(fa, b, m)], m, fa[b].k, _npsi(fa, b, m))
+    ψf = _psifull(ψ, fa[b].J, m)
+    ψf, 1e-8 * maximum(vec(sum(abs2, Λ; dims = 2)) .+ ψf)
+end
+function _psi_gpos(dims, fa, b, j)
+    o = sum(_isext(fa, a) ? _bnp(fa, a, dims[a]) : dims[a] * (dims[a] + 1) ÷ 2 for a in 1:b-1; init = 0)
+    m = dims[b]
+    _isext(fa, b) ? o + length(_lpairs(m, fa[b].k)) + findfirst(==(j), fa[b].J) :
+                    o + findfirst(==((j, j)), _vech(m))
+end
+
+# count iterates with ψ_j at its floor and ∂logL/∂ψ_j ≤ 0; true if some
+# ψ_j has been there for two (they are added to az.auto)
+function _az_count!(az, θ, ev, dims, fa)
+    sw = false
+    for b in eachindex(dims)
+        az.on[b] || continue
+        ψf, lo = _psi_floor(θ, dims, fa, b)
+        for j in 1:dims[b]
+            (j in az.user[b] || j in az.auto[b]) && continue
+            if ψf[j] ≤ 1.001 * lo && ev.grad[_psi_gpos(dims, fa, b, j)] ≤ 0
+                az.cnt[b][j] += 1
+                if az.cnt[b][j] ≥ 2 && !(j in az.released[b])
+                    push!(az.auto[b], j)
+                    sw = true
+                end
+            else
+                az.cnt[b][j] = 0
+            end
+        end
+    end
+    sw
+end
+
+# at convergence: evaluate with every ψ_j fixed by autozero at its floor;
+# release those whose score promises an increase of more than 1e-6 in log
+# L (½g²/H). Returns the new θ and structures, or nothing.
+function _az_release!(az, ctx, θ, dims, fa)
+    any(!isempty, az.auto) || return nothing
+    cand = [copy(a) for a in az.auto]
+    for b in eachindex(dims)
+        az.on[b] && filter!(j -> !(j in az.released[b]), cand[b])
+    end
+    any(!isempty, cand) || return nothing
+    trial = [az.on[b] ? _az_blk(x.k, dims[b], sort!(union(az.user[b], setdiff(az.auto[b], cand[b]))), az.ext[b]) : x
+             for (b, x) in enumerate(fa)]
+    θt = _reparam(θ, dims, fa, trial)
+    for b in eachindex(dims)
+        isempty(cand[b]) && continue
+        _, lo = _psi_floor(θt, dims, trial, b)
+        k = sum(_bnp(trial, a, dims[a]) for a in 1:b-1; init = 0)
+        np = _bnp(trial, b, dims[b])
+        J = trial[b].J === nothing ? collect(1:dims[b]) : trial[b].J
+        for j in cand[b]
+            θt[k+np-length(J)+findfirst(==(j), J)] = lo
+        end
+    end
+    ev = _reml_eval(merge(ctx, (; fa = trial)), θt; full = true)
+    haskey(ev, :grad) || return nothing
+    rel = false
+    for b in eachindex(dims), j in cand[b]
+        i = _psi_gpos(dims, trial, b, j)
+        g, h = ev.grad[i], ev.AI[i, i]
+        if g > 0 && g^2 / (2 * max(h, floatmin())) > 1e-6
+            push!(az.released[b], j)
+            filter!(!=(j), az.auto[b])
+            az.cnt[b][j] = 0
+            rel = true
+        end
+    end
+    rel || return nothing
+    fan = _az_fa(az, dims)
+    θn = _reparam(θt, dims, trial, fan)          # released ψ_j start at their floor
+    θn, fan
 end
 
 # θ = θ₀ + Kβ: one column of K per free parameter and per set in `equal`
