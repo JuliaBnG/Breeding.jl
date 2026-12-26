@@ -341,3 +341,86 @@ end
         @test r.σ²e ≈ r1.σ²e rtol = 1e-5
     end
 end
+
+@testset "REML: factor-analytic G (FA_k)" begin
+    # Jacobian of vech(ΛΛ′ + Ψ) against central differences
+    Λ = [1.2 0.0; -0.4 0.9; 0.7 0.3; 0.1 -0.5]
+    ψ = [0.5, 0.8, 0.3, 1.1]
+    v = Breeding._fa_pars(Λ, ψ)
+    @test length(v) == Breeding._npar(4, 2) == 11
+    f(w) = Breeding._pars(Breeding._unpack(w, [4], [2]))
+    J = Breeding._fa_jacobian(Λ, ψ, false)
+    Jd = reduce(hcat, [(f(v + 1e-6 * e) - f(v - 1e-6 * e)) / 2e-6 for e in eachcol(Matrix(1.0I, 11, 11))])
+    @test J ≈ Jd atol = 1e-8
+    φ = Breeding._to_phi(v, [4], [false], [2])
+    @test Breeding._from_phi(φ, [4], [false], [2]) ≈ v
+    @test Breeding._jacobian(v, [4], [false], [2]) ≈ J * Diagonal([ones(7); ψ])
+    # starting values reproduce G where the FA structure is exact
+    G = Λ * Λ' + Diagonal(ψ)
+    s = Breeding._fa_start(G, 2)
+    Ls, ps = Breeding._fa_parts(s, 4, 2)
+    @test Ls[1, 2] == 0 && all(diag(Ls) .≥ 0) && all(ps .> 0)
+
+    # E environments, q genotypes, 80% of the genotype × environment
+    # cells recorded with two replicates each (with one record per cell,
+    # the genetic and residual variance of an environment are confounded),
+    # heterogeneous residuals
+    function met(rng, Λ, ψ, q)
+        E = size(Λ, 1)
+        g = randn(rng, q, size(Λ, 2)) * Λ' + randn(rng, q, E) * Diagonal(sqrt.(ψ))
+        env = repeat(1:E, inner = q)
+        gen = repeat(1:q, outer = E)
+        keep = rand(rng, length(env)) .< 0.8
+        env, gen = repeat(env[keep], 2), repeat(gen[keep], 2)
+        keep = trues(length(env))
+        env, gen = env[keep], gen[keep]
+        y = [2.0 * e + g[i, e] + randn(rng) * sqrt(1.0 + e / 4) for (i, e) in zip(gen, env)]
+        X, _ = incidence(env)
+        Zs = [sparse(findall(==(e), env), gen[env.==e], 1.0, length(y), q) for e in 1:E]
+        y, X, Zs, HetClasses(env, fill(2.0, E))
+    end
+
+    # order 3, FA1 has as many parameters as an unstructured matrix: same
+    # maximum, inside the parameter space
+    y, X, Zs, res = met(Xoshiro(11), reshape([2.0, 1.5, 1.2], 3, 1), [1.0, 0.8, 1.2], 400)
+    G0 = Matrix(1.0I, 3, 3) .+ 0.5
+    ru = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, param = :cholesky)
+    rf = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, param = :cholesky,
+              structure = [FactorAnalytic(1)])
+    @test rf.iterations < 200
+    @test rf.logL ≈ ru.logL atol = 1e-6
+    @test rf.G0[1] ≈ ru.G0[1] rtol = 1e-4
+    @test rf.G0[1] ≈ rf.Λ[1] * rf.Λ[1]' + Diagonal(rf.ψ[1])
+    @test size(rf.AIinv) == (3 + 6, 3 + 6)
+
+    # order 5, FA2 truth: FA1 ≤ FA2 ≤ US; FA2 reaches the same maximum
+    # from the default start and from the truth
+    Λt = [1.5 0.0; 1.2 0.6; 0.8 -0.9; 1.0 0.4; -0.3 1.1]
+    ψt = [0.4, 0.6, 0.3, 0.5, 0.7]
+    y, X, Zs, res = met(Xoshiro(12), Λt, ψt, 300)
+    G0 = Matrix(1.0I, 5, 5) .+ 0.3
+    eff = [RandomEffect(Zs, I, G0)]
+    ru = reml(y, X, eff; residual = res, param = :cholesky, maxiter = 500)
+    r1 = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(1)])
+    r2 = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2)])
+    r2t = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(Λt, ψt)])
+    for r in (r1, r2, r2t)
+        @test r.iterations < 200
+        @test all(diff(r.logLs) .≥ -1e-9)
+        @test all(r.ψ[1] .> 0)
+    end
+    @test r1.logL ≤ r2.logL + 1e-6
+    @test r2.logL ≤ ru.logL + 1e-6
+    @test r2.logL ≈ r2t.logL atol = 1e-5
+    @test r2.G0[1] ≈ r2t.G0[1] rtol = 1e-3
+    @test size(r2.Λ[1]) == (5, 2) && r2.Λ[1][1, 2] == 0
+    @test size(r2.AIinv, 1) == size(r2.history, 1) == 5 + 14
+    @test norm(r2.G0[1] - Λt * Λt' - Diagonal(ψt)) < norm(Λt * Λt' + Diagonal(ψt))   # sensible estimate
+
+    # argument checks
+    @test_throws ArgumentError FactorAnalytic(0)
+    @test_throws ArgumentError FactorAnalytic([1.0 0.5; 0.5 1.0; 0.2 0.1], [1.0, 1.0, 1.0])   # Λ[1, 2] ≠ 0
+    @test_throws ArgumentError reml(y, X, eff; residual = res, structure = [FactorAnalytic(1)])   # :natural
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(5)])
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(4)])  # 5·4−6+5 > 15
+end

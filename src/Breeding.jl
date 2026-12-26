@@ -65,7 +65,7 @@ export incidence, nested, legendre, linear_spline, mt_blocks, mt_stack, mt_rinv,
 export RandomEffect, MME, MMEOperator, mme, solve_mme, solutions, lhs_inverse, pev, reliability, pev_candidates, selected_inverse
 export jacobi, gauss_seidel, pcg, AnimalModelIOD, rhs
 export covariance_function, henderson3, sire_contrasts, fit_mean_squares, reml, REMLResult
-export ResidualStructure, Homogeneous, HetClasses, MultiTrait
+export ResidualStructure, Homogeneous, HetClasses, MultiTrait, FactorAnalytic
 export AR1xAR1, ar1_inv, grid_incidence, bspline_basis, pspline_2d
 export gibbs_sweep!, gibbs, gibbs_mt, GibbsResult, gibbs_threshold, ThresholdGibbsResult
 export center_genotypes, snp_from_gblup, gblup_index, base_allele_frequencies, pseudo_snps
