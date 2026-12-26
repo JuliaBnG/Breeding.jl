@@ -698,8 +698,12 @@ never formed. The derivatives with respect to ``\\Lambda_{jc}`` are
 \\sum_a \\Lambda_{ac}Z_a``, ``s_j = Z_j'Py``), the trace taken from
 elements of ``C^{-1}`` on the pattern of ``C``, and the working variates
 ``Z_j\\hat f_c + Z^*_cKs_j`` (``K`` from a factorisation of ``K^{-1}``).
-The extended equations are rebuilt at every evaluation (their design
-depends on ``\\Lambda``); they are not supported with an
+Their design depends on ``\\Lambda``, but not their pattern: their setup
+is made once per structure, and an evaluation forms the products
+``W_a'W_b`` of their design from those of the original equations
+(``W_{ext} = W T(\\Lambda)``, every entry a fixed entry times ``1``,
+``\\Lambda_{ac}`` or ``\\Lambda_{ac}\\Lambda_{bd}``), keeping the symbolic
+factorisation and selected-inversion plan. They are not supported with an
 [`AR1xAR1`](@ref) `Kinv` for the structured effect. Multi-trait models
 ([`MultiTrait`](@ref) residuals, one component per trait) are supported:
 the elements of ``C^{-1}`` needed lie on the pattern of ``C`` for any
@@ -802,7 +806,9 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
         end
     end
     cons = (; K, fix, equal)
-    ctx = (; yv, X, zero, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk, fa)
+    # extc: setups of the extended equations kept across evaluations
+    ctx = (; yv, X, zero, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk, fa,
+           extc = Dict{Any,Any}())
 
     ev = _reml_eval(ctx, θ; full = true)
     # automatic ψ_j = 0 (FactorAnalytic autozero): the layout of AIinv and
@@ -1377,11 +1383,12 @@ function _ext_eval(ctx, θ; full::Bool)
         h += E.nλ
     end
     Wt = _hcat_keep(Any[sparse(X), (r.Z for r in efft)...])
-    st = _setup(yv, X, Wt, efft, blocks, zero)
+    wv = [1.0; reduce(vcat, [vec(E.Λ) for E in ext]; init = Float64[])]   # coefficients of the products
+    st, hc = _ext_store!(ctx, Wt, efft, wv)
     skt = [k for (k, r) in enumerate(efft) if r.Kinv isa AR1xAR1]
     ctxt = merge(ctx, (; W = Wt, effects = efft, dims = dimst, logv = [logv[1:nR]; falses(length(efft))],
                        logK = logKt, store = st, sk = skt, fa = nothing))
-    ev = _reml_eval(ctxt, θt; full, hook = full ? (hk -> _ext_hook(hk, ext)) : nothing)
+    ev = _reml_eval(ctxt, θt; full, hook = full ? (hk -> _ext_hook(hk, ext, hc)) : nothing)
     (full && haskey(ev, :grad)) || return ev
     # solutions in the layout of the original model: û = (Λ ⊗ I)f̂ + δ̂
     xt = ev.x
@@ -1409,28 +1416,169 @@ function _ext_eval(ctx, θ; full::Bool)
     (logL = ev.logL, grad = ev.grad[idx], AI = Symmetric(Matrix(ev.AI)[idx, idx]), em_R = ev.em_R, em_G = ev.em_G, x = x)
 end
 
+# Σ_t C⁻¹[pos[t, c]] B[t] (function barrier: the positions are cached untyped)
+function _ext_trace(Ev::Vector{Float64}, pos::Matrix{Int}, vals::Vector{Float64}, c::Int)
+    acc = 0.0
+    @inbounds for t in eachindex(vals)
+        acc += Ev[pos[t, c]] * vals[t]
+    end
+    acc
+end
+
+# The setup of the extended equations (`_setup`) for one structure (the
+# sets J of every extended effect), kept across evaluations in ctx.extc.
+# The patterns of W, C and R⁻¹ do not depend on Λ (structural zero
+# loadings stay stored), and W_ext = W T(Λ), with T mapping the columns of
+# u_a to those of f_c (coefficient Λ_ac) and of δ_a (1), so every stored
+# product M_i = W_a′W_b of the extended equations is a sum of fixed
+# entries of the same product of the original equations (ctx.store) times
+# 1, Λ_ac or Λ_ac Λ_bd. These terms are listed once; an evaluation then
+# copies the values of W through a fixed index map and accumulates the
+# terms, and the CHOLMOD symbolic factorisation and selected-inversion
+# plan are kept. A changed pattern of W, or a nonzero term outside the
+# stored pattern, falls back to a new setup. Returns the setup and the
+# hook's cache. `wv`: [1; vec(Λ) of every extended effect].
+function _ext_store!(ctx, Wt, efft, wv)
+    (; yv, X, blocks, zero, fa, extc) = ctx
+    key = [(b, x.k, x.J) for (b, x) in enumerate(fa) if x.J !== nothing]
+    c = get(extc, key, nothing)
+    if c !== nothing && Wt.colptr == c.colptr && Wt.rowval == c.rowval && _ext_refresh!(c, Wt, wv)
+        return c.st, c.hook
+    end
+    st = _setup(yv, X, Wt, efft, blocks, zero)
+    c = ctx.be == :vspace ? nothing : _ext_cache(ctx, st, Wt)
+    c === nothing ? delete!(extc, key) : (extc[key] = c)
+    st, c === nothing ? Dict{Any,Any}() : c.hook
+end
+
+# columns of the extended equations (after `keepcol`) and coefficient
+# codes (index into wv) of every column of the original ones
+function _ext_colmap(ctx, st)
+    (; X, effects, fa, nR, zero, store) = ctx
+    p0 = size(X, 2)
+    ow = Vector{Vector{Tuple{Int,Int}}}()          # per original W column
+    for j in 1:p0
+        push!(ow, [(j, 1)])
+    end
+    o, lo = p0, 1                                  # next extended column; offset of Λ in wv (minus one)
+    for (e, r) in enumerate(effects)
+        b = nR + e
+        m, q = ncomponents(r), nlevels(r)
+        if !_isext(fa, b)
+            for t in 1:m*q
+                push!(ow, [(o + t, 1)])
+            end
+            o += m * q
+            continue
+        end
+        kf, J = fa[b].k, fa[b].J
+        for a in 1:m, g in 1:q
+            v = [(o + (c - 1) * q + g, lo + a + (c - 1) * m) for c in 1:kf]
+            ja = findfirst(==(a), J)
+            ja === nothing || push!(v, (o + kf * q + (ja - 1) * q + g, 1))
+            push!(ow, v)
+        end
+        o += (kf + length(J)) * q
+        lo += m * kf
+    end
+    # to kept columns: original (store.keepcol) and extended (st.keepcol)
+    ke = zeros(Int, o)
+    ke[st.keepcol] = 1:length(st.keepcol)
+    [[(ke[c], w) for (c, w) in ow[k] if ke[c] > 0] for k in store.keepcol]
+end
+
+function _ext_cache(ctx, st, Wt)
+    store = ctx.store
+    length(store.Mkey) == length(st.Mkey) && store.Mkey == st.Mkey || return nothing
+    # tags: entry t of Wt carries the value t
+    tag = SparseMatrixCSC(Wt.m, Wt.n, Wt.colptr, Wt.rowval, collect(1.0:nnz(Wt)))[:, st.keepcol]
+    nnz(tag) == nnz(st.Wk) || return nothing
+    cm = _ext_colmap(ctx, st)
+    terms = Any[]
+    for (i, Mo) in enumerate(store.M)
+        Me = st.M[i]
+        rows = rowvals(Mo)
+        pe, po, ca, cb = Int[], Int[], Int[], Int[]          # in the stored pattern
+        qo, qa, qb = Int[], Int[], Int[]                     # outside it (must stay 0)
+        for s_ in axes(Mo, 2), t in nzrange(Mo, s_)
+            for (p_, a_) in cm[rows[t]], (q_, b_) in cm[s_]
+                k = _spos(Me, p_, q_)
+                if k == 0
+                    push!(qo, t); push!(qa, a_); push!(qb, b_)
+                else
+                    push!(pe, k); push!(po, t); push!(ca, a_); push!(cb, b_)
+                end
+            end
+        end
+        push!(terms, (; pe, po, ca, cb, qo, qa, qb))
+    end
+    (; st, store_M = store.M, colptr = copy(Wt.colptr), rowval = copy(Wt.rowval), wkmap = Int.(nonzeros(tag)), terms,
+     hook = Dict{Any,Any}())
+end
+
+# new values of W and of the products M_i in a kept setup; false if a
+# nonzero term falls outside the stored pattern
+function _ext_refresh!(c, Wt, wv)
+    st = c.st
+    nonzeros(st.Wk) .= view(nonzeros(Wt), c.wkmap)
+    Mo = c.store_M
+    for (i, tm) in enumerate(c.terms)
+        vo = nonzeros(Mo[i])
+        _ext_outside_zero(tm.qo, tm.qa, tm.qb, wv, vo) || return false
+        _ext_accum!(nonzeros(st.M[i]), tm.pe, tm.po, tm.ca, tm.cb, wv, vo)
+    end
+    true
+end
+
+# function barriers (the cache is held untyped)
+function _ext_outside_zero(qo::Vector{Int}, qa::Vector{Int}, qb::Vector{Int}, wv::Vector{Float64}, vo::Vector{Float64})
+    @inbounds for u in eachindex(qo)
+        iszero(wv[qa[u]] * wv[qb[u]] * vo[qo[u]]) || return false
+    end
+    true
+end
+
+function _ext_accum!(nz::Vector{Float64}, pe::Vector{Int}, po::Vector{Int}, ca::Vector{Int}, cb::Vector{Int},
+                     wv::Vector{Float64}, vo::Vector{Float64})
+    fill!(nz, 0.0)
+    @inbounds for u in eachindex(pe)
+        nz[pe[u]] += wv[ca[u]] * wv[cb[u]] * vo[po[u]]
+    end
+    nz
+end
+
 # derivatives with respect to the loadings of every extended effect (in
 # the order of `_lpairs`), and their working variates
-function _ext_hook(hk, ext)
+function _ext_hook(hk, ext, hc = Dict{Any,Any}())
     (; Ev, store, Rinv, re, x, Km, blocksU) = hk
     S, Wk = store.S, store.Wk
     grads, fs = Float64[], Vector{Vector{Float64}}()
-    for E in ext
+    for (ie, E) in enumerate(ext)
         (; m, kf, q, Zs, Zst, itf) = E
         F̂ = reshape(x[blocksU[itf]], q, kf)
-        Kf = cholesky(Symmetric(Km[itf] isa SparseMatrixCSC ? Km[itf] : Matrix(Km[itf])))
+        # factor of K⁻¹ (constant: no AR1xAR1 in the extended equations)
+        Kf = get!(() -> cholesky(Symmetric(Km[itf] isa SparseMatrixCSC ? Km[itf] : Matrix(Km[itf]))), hc, (:Kf, ie))
         off = store.off[itf]
         s = [Zs[j]' * re for j in 1:m]
         TL = zeros(m, kf)
         for j in 1:m
             B = Wk' * (Rinv * Zs[j])                    # W′R⁻¹Z_j
             rows, vals = rowvals(B), nonzeros(B)
-            for g in 1:q, t in nzrange(B, g)
-                for c in 1:kf
+            # positions in C (and C⁻¹) of the entries (f_c level g, row of B),
+            # kept while the pattern of B is unchanged
+            P = get(hc, (:pos, ie, j), nothing)
+            if P === nothing || P.colptr != B.colptr || P.rowval != rows
+                pos = Matrix{Int}(undef, length(vals), kf)
+                for g in 1:q, t in nzrange(B, g), c in 1:kf
                     pp = _spos(S, off + (c - 1) * q + g, rows[t])
                     pp == 0 && error("extended equations: element ($(off + (c - 1) * q + g), $(rows[t])) of C⁻¹ outside the pattern of C (factor $c, level $g, component $j; offsets $(store.off), $(size(S, 1)) equations)")
-                    TL[j, c] += Ev[pp] * vals[t]
+                    pos[t, c] = pp
                 end
+                P = (; colptr = copy(B.colptr), rowval = copy(rows), pos)
+                hc[(:pos, ie, j)] = P
+            end
+            for c in 1:kf
+                TL[j, c] += _ext_trace(Ev, P.pos, vals, c)
             end
         end
         for (j, c) in _lpairs(m, kf)

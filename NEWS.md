@@ -33,6 +33,15 @@
     trace from C⁻¹ on the pattern of C; working variates
     Z_j f̂_c + Z*_c K s_j. `FactorAnalytic(k; extended = true)` uses them
     with every ψ.
+  - The setup of the extended equations is kept across evaluations: their
+    pattern does not depend on Λ, and the products W_a′W_b of their design
+    are formed from those of the original equations (W_ext = W T(Λ)) by a
+    term list made once, with the symbolic factorisation, the
+    selected-inversion plan and the positions of the loading traces kept.
+    S4 (10 traits, 2004 animals): PC2 0.19 s per iterate instead of
+    about 1.05; extended FA2 1.0 s (24 558 equations; FA2 through G₀⁻¹
+    0.7 s). S5B (15 environments): extended FA2 1.6 s instead of 5.0,
+    PC1/PC2 0.8 s instead of 1.4. Log-likelihoods unchanged.
   - Not supported: an `AR1xAR1` `Kinv` for the structured effect.
     Multi-trait models (`MultiTrait` residuals, one component per trait)
     work: on a simulated 5-trait model with missing records, FA2 through
