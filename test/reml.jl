@@ -348,13 +348,13 @@ end
     ψ = [0.5, 0.8, 0.3, 1.1]
     v = Breeding._fa_pars(Λ, ψ)
     @test length(v) == Breeding._npar(4, 2) == 11
-    f(w) = Breeding._pars(Breeding._unpack(w, [4], [2]))
+    f(w) = Breeding._pars(Breeding._unpack(w, [4], [Breeding._Blk(2, nothing)]))
     J = Breeding._fa_jacobian(Λ, ψ, false)
     Jd = reduce(hcat, [(f(v + 1e-6 * e) - f(v - 1e-6 * e)) / 2e-6 for e in eachcol(Matrix(1.0I, 11, 11))])
     @test J ≈ Jd atol = 1e-8
-    φ = Breeding._to_phi(v, [4], [false], [2])
-    @test Breeding._from_phi(φ, [4], [false], [2]) ≈ v
-    @test Breeding._jacobian(v, [4], [false], [2]) ≈ J * Diagonal([ones(7); ψ])
+    φ = Breeding._to_phi(v, [4], [false], [Breeding._Blk(2, nothing)])
+    @test Breeding._from_phi(φ, [4], [false], [Breeding._Blk(2, nothing)]) ≈ v
+    @test Breeding._jacobian(v, [4], [false], [Breeding._Blk(2, nothing)]) ≈ J * Diagonal([ones(7); ψ])
     # starting values reproduce G where the FA structure is exact
     G = Λ * Λ' + Diagonal(ψ)
     s = Breeding._fa_start(G, 2)
@@ -417,8 +417,34 @@ end
     @test size(r2.AIinv, 1) == size(r2.history, 1) == 5 + 14
     @test norm(r2.G0[1] - Λt * Λt' - Diagonal(ψt)) < norm(Λt * Λt' + Diagonal(ψt))   # sensible estimate
 
+    # extended equations (u = (Λ ⊗ I)f + δ, no G₀⁻¹): with all ψ, the
+    # same fit as through G₀⁻¹; reduced rank and ψ fixed at 0 in between
+    r2e = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2; extended = true)])
+    @test r2e.logL ≈ r2.logL atol = 1e-6
+    @test r2e.G0[1] ≈ r2.G0[1] rtol = 1e-4
+    @test r2e.solutions ≈ r2.solutions rtol = 1e-4 atol = 1e-6
+    @test size(r2e.AIinv) == size(r2.AIinv)
+    rr2 = reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(2)])
+    rz = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2; zero = [1, 3])])
+    for r in (r2e, rr2, rz)
+        @test r.iterations < 200
+        @test all(diff(r.logLs) .≥ -1e-9)
+    end
+    @test rank(rr2.G0[1]; rtol = 1e-10) == 2
+    @test rr2.G0[1] ≈ rr2.Λ[1] * rr2.Λ[1]'
+    @test rz.ψ[1][[1, 3]] == [0.0, 0.0] && all(rz.ψ[1][[2, 4, 5]] .> 0)
+    @test rr2.logL ≤ rz.logL + 1e-6
+    @test rz.logL ≤ r2.logL + 1e-6
+    @test size(rz.AIinv, 1) == 5 + 9 + 3
+    # full rank: the Cholesky factor, the same maximum as unstructured
+    rr5 = reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(5)], maxiter = 500)
+    @test rr5.logL ≈ ru.logL atol = 1e-5
+    @test rr5.G0[1] ≈ ru.G0[1] rtol = 1e-3
+
     # argument checks
     @test_throws ArgumentError FactorAnalytic(0)
+    @test_throws ArgumentError ReducedRank(0)
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(6)])
     @test_throws ArgumentError FactorAnalytic([1.0 0.5; 0.5 1.0; 0.2 0.1], [1.0, 1.0, 1.0])   # Λ[1, 2] ≠ 0
     @test_throws ArgumentError reml(y, X, eff; residual = res, structure = [FactorAnalytic(1)])   # :natural
     @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(5)])

@@ -22,9 +22,24 @@
   - Simulated multi-environment trials (15 environments, 800
     genotypes): log L of FA1 and FA2 equal to Echidna's (−24401.591,
     −24214.331), 26–34 iterations, 2–3 s.
-  - Not yet: ψ exactly 0 and reduced-rank (PC_k) matrices, which need
-    the extended mixed-model equations (Thompson et al., 2003; Meyer,
-    2009) so that G₀⁻¹ is never formed.
+- `reml`: reduced-rank covariance matrices, `structure =
+  [ReducedRank(k)]` (G₀ = ΛΛ′ of rank k, WOMBAT's PC models), and
+  factor-analytic matrices with specific variances fixed at 0,
+  `FactorAnalytic(k; zero = [j, …])` (TODO-B3, second part).
+  - Fitted through the extended mixed-model equations (Thompson et al.,
+    2003; Meyer, 2009): u = (Λ ⊗ I)f + δ, common factors f ~ N(0, I ⊗ K)
+    and specific effects δ_j ~ N(0, ψ_j K) for the estimated ψ, so G₀⁻¹
+    is never formed. Gradient for Λ_jc: −tr(K Z*_c′PZ_j) + s_j′f̂_c, the
+    trace from C⁻¹ on the pattern of C; working variates
+    Z_j f̂_c + Z*_c K s_j. `FactorAnalytic(k; extended = true)` uses them
+    with every ψ.
+  - Not supported: an `AR1xAR1` `Kinv` for the structured effect; a
+    residual group holding records of several of its components.
+  - Simulated multi-environment trials: PC1 and PC2 log L equal to
+    WOMBAT's (5 environments −7060.945, −6990.344; 15 environments
+    −24607.513, −24282.018), in 17–38 iterations (WOMBAT stopped at
+    its 520-round limit for three of them); FA2 with the floored ψ fixed
+    at 0 reaches the same log L in 8–12 iterations instead of 17–30.
 
 ## v0.8.8 (2026-12-27)
 

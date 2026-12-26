@@ -69,6 +69,7 @@ Homogeneous
 HetClasses
 MultiTrait
 FactorAnalytic
+ReducedRank
 AR1xAR1
 ar1_inv
 gibbs

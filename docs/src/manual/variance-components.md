@@ -156,9 +156,15 @@ r.G0[1]               # Λ Λ′ + diag(ψ)
 ```
 
 Specific variances at the boundary (Heywood cases) are kept at
-``10^{-8}`` times the largest variance of ``\mathbf{G}_0``. On a
-simulated trial of 15 environments the log-likelihoods of FA1 and FA2
-equal Echidna's.
+``10^{-8}`` times the largest variance of ``\mathbf{G}_0``, or can be
+fixed at 0 (`FactorAnalytic(2; zero = [4])`), as ASReml and Echidna do.
+A reduced-rank matrix ``\mathbf{G}_0 = \boldsymbol{\Lambda}\boldsymbol{\Lambda}'``
+(the leading principal components, WOMBAT's `PC` models) is
+[`ReducedRank`](@ref)`(k)`. Both are fitted through the extended
+mixed-model equations, with common factors and specific effects as
+random effects, so that the singular ``\mathbf{G}_0`` is never inverted.
+On a simulated trial of 15 environments the log-likelihoods of FA1 and
+FA2 equal Echidna's, and those of PC1 and PC2 WOMBAT's.
 
 ---
 
