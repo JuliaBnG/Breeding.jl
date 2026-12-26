@@ -158,6 +158,47 @@ function _rblocks(r::MultiTrait, n)
 end
 
 """
+    FactorAnalytic(k)
+    FactorAnalytic(Λ, ψ)
+
+Factor-analytic structure ``\\mathrm{FA}_k`` for the covariance matrix
+of a random effect with ``m`` components, for the `structure` keyword
+of [`reml`](@ref):
+
+```math
+G_0 = \\Lambda\\Lambda' + \\operatorname{diag}(\\psi),
+```
+
+with ``m \\times k`` loadings ``\\Lambda`` (``\\Lambda_{ij} = 0`` for ``j >
+i``, which fixes the rotation; ``mk - k(k-1)/2`` free loadings) and ``m``
+specific variances ``\\psi_j > 0``, as ASReml's `fa(env, k)` (Smith et
+al., 2001). The number of parameters must not exceed ``m(m+1)/2``.
+`FactorAnalytic(k)` starts from the effect's `G0` (its ``k`` leading
+eigenvectors, rotated to the lower-trapezoidal form, and the remaining
+diagonal, at least a tenth of each variance); `FactorAnalytic(Λ, ψ)`
+starts from the given values (entries of `Λ` above the diagonal must
+be 0).
+"""
+struct FactorAnalytic
+    k::Int
+    Λ::Union{Nothing,Matrix{Float64}}
+    ψ::Union{Nothing,Vector{Float64}}
+    function FactorAnalytic(k::Integer)
+        k ≥ 1 || throw(ArgumentError("FactorAnalytic needs k ≥ 1"))
+        new(Int(k), nothing, nothing)
+    end
+    function FactorAnalytic(Λ::AbstractMatrix{<:Real}, ψ::AbstractVector{<:Real})
+        m, k = size(Λ)
+        1 ≤ k < m || throw(ArgumentError("Λ must be m × k with 1 ≤ k < m"))
+        length(ψ) == m || throw(ArgumentError("ψ must have $m elements"))
+        all(>(0), ψ) || throw(ArgumentError("specific variances must be positive"))
+        all(Λ[i, j] == 0 for j in 1:k for i in 1:j-1) ||
+            throw(ArgumentError("Λ must be 0 above the diagonal (Λ[i, j] = 0 for j > i)"))
+        new(k, Matrix{Float64}(Λ), Vector{Float64}(ψ))
+    end
+end
+
+"""
     REMLResult
 
 Output of [`reml`](@ref), all at the returned estimates:
@@ -181,7 +222,12 @@ Output of [`reml`](@ref), all at the returned estimates:
   a full step, ``2^{-h}`` after ``h`` halvings), or 0 for an EM step;
 - `ρ`: the correlations `(ρrow, ρcol)` of every random effect with an
   [`AR1xAR1`](@ref) `Kinv`, in the order of the effects (empty if
-  none). They follow the covariances in `AIinv` and `history`.
+  none). They follow the covariances in `AIinv` and `history`;
+- `Λ`, `ψ`: the loadings and specific variances of every random effect
+  with a [`FactorAnalytic`](@ref) structure (empty for the others). In
+  `AIinv` and `history` such an effect has, in place of the lower
+  triangle of its `G0`, its free loadings (the lower trapezoid of `Λ`,
+  by columns), then `ψ`.
 """
 struct REMLResult
     σ²e::Float64
@@ -196,99 +242,213 @@ struct REMLResult
     steps::Vector{Float64}
     R0::Vector{Matrix{Float64}}
     ρ::Vector{Float64}
+    Λ::Vector{Matrix{Float64}}
+    ψ::Vector{Vector{Float64}}
 end
 
 # ---- parameters ------------------------------------------------------
-# θ: the lower triangles (by columns) of all covariance matrices,
-# residual matrices first, then the G₀ₖ; `dims` their orders. On the
-# Cholesky scale, 1 × 1 residual matrices are parameterised by log σ²
-# (`logv`), all others by their Cholesky factor with log diagonal.
+# θ: the parameters of all covariance matrices, residual matrices first,
+# then the G₀ₖ; `dims` their orders. An unstructured matrix has its lower
+# triangle (by columns); a factor-analytic one (`fa[b] = k > 0`) its free
+# loadings (the lower trapezoid of the m × k Λ, by columns), then its m
+# specific variances ψ. On the Cholesky scale (φ), 1 × 1 residual matrices
+# are parameterised by log σ² (`logv`), other unstructured ones by their
+# Cholesky factor with log diagonal, factor-analytic ones by their
+# loadings and log ψ. `fa === nothing`: no factor-analytic matrix.
 
 # lower-triangle index pairs of an m × m covariance matrix
 _vech(m) = [(i, j) for j in 1:m for i in j:m]
 
+# index pairs of the free loadings of an m × k lower-trapezoidal Λ
+_lpairs(m, k) = [(i, j) for j in 1:k for i in j:m]
+
+_kfa(fa, b) = fa === nothing ? 0 : fa[b]
+
+# number of parameters of a matrix of order m (k = 0: unstructured)
+_npar(m, k) = k == 0 ? m * (m + 1) ÷ 2 : m * k - k * (k - 1) ÷ 2 + m
+
 _pars(mats) = reduce(vcat, [[M[i, j] for (i, j) in _vech(size(M, 1))] for M in mats]; init = Float64[])
 
-function _unpack(θ, dims)
+# Λ and the last m elements (ψ, or log ψ) of a factor-analytic block
+function _fa_parts(v, m, k)
+    Λ = zeros(m, k)
+    for (c, (i, j)) in enumerate(_lpairs(m, k))
+        Λ[i, j] = v[c]
+    end
+    Λ, v[end-m+1:end]
+end
+
+_fa_pars(Λ, ψ) = [[Λ[i, j] for (i, j) in _lpairs(size(Λ)...)]; ψ]
+
+# starting FA_k parameters from a covariance matrix G: the k leading
+# eigenvectors, rotated to lower-trapezoidal form (Λ₀′ = QR, Λ = R′, so
+# that ΛΛ′ = Λ₀Λ₀′) with a non-negative diagonal, and ψ the remaining
+# diagonal, at least a tenth of each variance
+function _fa_start(G, k)
+    m = size(G, 1)
+    E = eigen(Symmetric(Matrix{Float64}(G)))
+    idx = sortperm(E.values; rev = true)[1:k]
+    Λ0 = E.vectors[:, idx] * Diagonal(sqrt.(max.(E.values[idx], 0.0)))
+    Λ = Matrix(qr(Matrix(Λ0')).R')[:, 1:k]
+    for j in 1:k
+        Λ[j, j] < 0 && (Λ[:, j] .*= -1)
+    end
+    d = diag(G)
+    ψ = max.(d .- vec(sum(abs2, Λ; dims = 2)), 0.1 .* d)
+    _fa_pars(Λ, ψ)
+end
+
+function _unpack(θ, dims, fa = nothing)
     mats = Matrix{Float64}[]
     k = 0
-    for m in dims
-        M = zeros(m, m)
-        for (i, j) in _vech(m)
-            k += 1
-            M[i, j] = M[j, i] = θ[k]
+    for (b, m) in enumerate(dims)
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        if kf > 0
+            Λ, ψ = _fa_parts(view(θ, k+1:k+np), m, kf)
+            push!(mats, Λ * Λ' + Diagonal(ψ))
+        else
+            M = zeros(m, m)
+            for (c, (i, j)) in enumerate(_vech(m))
+                M[i, j] = M[j, i] = θ[k+c]
+            end
+            push!(mats, M)
         end
-        push!(mats, M)
+        k += np
     end
     mats
 end
 
 # number of covariance parameters; any further elements of θ are the
 # correlations (ρ_row, ρ_col) of the AR1xAR1 effects, |ρ| < 1
-_ncov(dims) = sum(m * (m + 1) ÷ 2 for m in dims; init = 0)
+_ncov(dims, fa = nothing) = sum(_npar(m, _kfa(fa, b)) for (b, m) in enumerate(dims); init = 0)
 
-_valid(θ, dims) = all(M -> isposdef(Symmetric(M)), _unpack(θ, dims)) &&
-                  all(x -> abs(x) < 1, @view θ[_ncov(dims)+1:end])
-
-function _to_phi(θ, dims, logv)
-    φ = Float64[]
-    for (M, lv) in zip(_unpack(θ, dims), logv)
-        if lv
-            push!(φ, log(M[1, 1]))
-        else
-            L = cholesky(Symmetric(M)).L
-            append!(φ, [i == j ? log(L[i, i]) : L[i, j] for (i, j) in _vech(size(M, 1))])
-        end
+# ψ > 0 of every factor-analytic block
+function _psi_pos(θ, dims, fa)
+    fa === nothing && return true
+    k = 0
+    for (b, m) in enumerate(dims)
+        np = _npar(m, fa[b])
+        fa[b] > 0 && !all(>(0), view(θ, k+np-m+1:k+np)) && return false
+        k += np
     end
-    append!(φ, atanh.(θ[_ncov(dims)+1:end]))          # correlations: ρ = tanh φ
+    true
 end
 
-function _from_phi(φ, dims, logv)
+_valid(θ, dims, fa = nothing) = _psi_pos(θ, dims, fa) &&
+                                all(M -> isposdef(Symmetric(M)), _unpack(θ, dims, fa)) &&
+                                all(x -> abs(x) < 1, @view θ[_ncov(dims, fa)+1:end])
+
+function _to_phi(θ, dims, logv, fa = nothing)
+    φ = Float64[]
+    k = 0
+    for (b, (m, lv)) in enumerate(zip(dims, logv))
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        v = θ[k+1:k+np]
+        if kf > 0
+            v[end-m+1:end] .= log.(v[end-m+1:end])
+            append!(φ, v)
+        elseif lv
+            push!(φ, log(v[1]))
+        else
+            M = _unpack(v, [m])[1]
+            L = cholesky(Symmetric(M)).L
+            append!(φ, [i == j ? log(L[i, i]) : L[i, j] for (i, j) in _vech(m)])
+        end
+        k += np
+    end
+    append!(φ, atanh.(θ[k+1:end]))          # correlations: ρ = tanh φ
+end
+
+function _from_phi(φ, dims, logv, fa = nothing)
     θ = Float64[]
     k = 0
-    for (m, lv) in zip(dims, logv)
-        if lv
-            push!(θ, exp(φ[k+=1]))
+    for (b, (m, lv)) in enumerate(zip(dims, logv))
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        if kf > 0
+            v = φ[k+1:k+np]
+            v[end-m+1:end] .= exp.(v[end-m+1:end])
+            append!(θ, v)
+        elseif lv
+            push!(θ, exp(φ[k+1]))
         else
             L = zeros(m, m)
-            for (i, j) in _vech(m)
-                k += 1
-                L[i, j] = i == j ? exp(φ[k]) : φ[k]
+            for (c, (i, j)) in enumerate(_vech(m))
+                L[i, j] = i == j ? exp(φ[k+c]) : φ[k+c]
             end
             G = L * L'
             append!(θ, [G[i, j] for (i, j) in _vech(m)])
         end
+        k += np
     end
     append!(θ, tanh.(φ[k+1:end]))
 end
 
 # keep every Cholesky pivot at least `rel` times the largest one of its
-# matrix (WOMBAT's limit for "small pivots"), so that estimates on the
-# boundary of the parameter space stay numerically positive definite
-function _floor_phi!(φ, dims, logv; rel = 1e-4)
+# matrix (WOMBAT's limit for "small pivots"), and every specific variance
+# of a factor-analytic matrix at least rel² times its largest variance,
+# so that estimates on the boundary of the parameter space stay
+# numerically positive definite
+function _floor_phi!(φ, dims, logv, fa = nothing; rel = 1e-4)
     k = 0
-    for (m, lv) in zip(dims, logv)
-        pr = _vech(m)
-        if !lv
-            d = [k + c for (c, (i, j)) in enumerate(pr) if i == j]
+    for (b, (m, lv)) in enumerate(zip(dims, logv))
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        if kf > 0
+            Λ, lψ = _fa_parts(view(φ, k+1:k+np), m, kf)
+            lo = log(maximum(vec(sum(abs2, Λ; dims = 2)) .+ exp.(lψ))) + 2log(rel)
+            φ[k+np-m+1:k+np] .= max.(lψ, lo)
+        elseif !lv
+            d = [k + c for (c, (i, j)) in enumerate(_vech(m)) if i == j]
             lo = maximum(φ[d]) + log(rel)
             φ[d] .= max.(φ[d], lo)
         end
-        k += length(pr)
+        k += np
     end
     φ[k+1:end] .= clamp.(φ[k+1:end], -9.0, 9.0)       # |ρ| ≤ tanh 9 ≈ 1 - 3e-8
     φ
 end
 
-# Jacobian ∂θ/∂φ (block diagonal)
-function _jacobian(θ, dims, logv)
+# ∂vech(G)/∂(loadings, ψ) of a factor-analytic block; with `logpsi`,
+# with respect to log ψ
+function _fa_jacobian(Λ, ψ, logpsi)
+    m, k = size(Λ)
+    pr = _vech(m)
+    lp = _lpairs(m, k)
+    J = zeros(length(pr), length(lp) + m)
+    for (c, (i, j)) in enumerate(lp)
+        for (r, (a, b)) in enumerate(pr)     # ∂G_ab/∂Λ_ij = δ_ai Λ_bj + Λ_aj δ_bi
+            J[r, c] = (a == i ? Λ[b, j] : 0.0) + (b == i ? Λ[a, j] : 0.0)
+        end
+    end
+    for (r, (a, b)) in enumerate(pr)
+        a == b && (J[r, length(lp)+a] = logpsi ? ψ[a] : 1.0)
+    end
+    J
+end
+
+# Jacobian ∂θ_cov/∂φ (block diagonal; θ_cov the lower triangles of all
+# covariance matrices, then the correlations, the scale of the gradient
+# and AI matrix of `_reml_eval`)
+function _jacobian(θ, dims, logv, fa = nothing)
     blocks = Matrix{Float64}[]
-    for (M, lv) in zip(_unpack(θ, dims), logv)
+    k = 0
+    for (b, (m, lv)) in enumerate(zip(dims, logv))
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        if kf > 0
+            push!(blocks, _fa_jacobian(_fa_parts(view(θ, k+1:k+np), m, kf)..., true))
+            k += np
+            continue
+        end
+        M = _unpack(θ[k+1:k+np], [m])[1]
+        k += np
         if lv
             push!(blocks, fill(M[1, 1], 1, 1))
             continue
         end
-        m = size(M, 1)
         L = cholesky(Symmetric(M)).L
         pr = _vech(m)
         J = zeros(length(pr), length(pr))
@@ -300,8 +460,25 @@ function _jacobian(θ, dims, logv)
         end
         push!(blocks, J)
     end
-    ρ = θ[_ncov(dims)+1:end]
+    ρ = θ[k+1:end]
     isempty(ρ) || push!(blocks, Matrix(Diagonal(1 .- ρ .^ 2)))
+    cat(blocks...; dims = (1, 2))
+end
+
+# Jacobian ∂θ_cov/∂θ (identity unless a matrix is factor-analytic, whose
+# block is ∂vech(G)/∂(loadings, ψ)); `nothing` if there is none
+function _jacobian_nat(θ, dims, fa)
+    (fa === nothing || all(==(0), fa)) && return nothing
+    blocks = Matrix{Float64}[]
+    k = 0
+    for (b, m) in enumerate(dims)
+        np = _npar(m, fa[b])
+        push!(blocks, fa[b] > 0 ? _fa_jacobian(_fa_parts(view(θ, k+1:k+np), m, fa[b])..., false) :
+                                  Matrix(1.0I, np, np))
+        k += np
+    end
+    nρ = length(θ) - k
+    nρ > 0 && push!(blocks, Matrix(1.0I, nρ, nρ))
     cat(blocks...; dims = (1, 2))
 end
 
@@ -309,7 +486,7 @@ end
     reml(y, X, effects; σ²e | residual, method = :ai, param = :natural,
          zero = Int[], fix = Int[], equal = Vector{Int}[], tol = 1e-8, ltol = nothing,
          ntol = nothing, maxiter = 200, maxhalve = 10, maxstep = 5.0,
-         backend = :auto) -> REMLResult
+         backend = :auto, structure = nothing) -> REMLResult
 
 Restricted maximum likelihood (Patterson and Thompson, 1971) for the
 mixed model
@@ -396,6 +573,22 @@ covariance matrix of order > 1 is kept at a condition number of at most
 otherwise, near a singular matrix, rounding in ``\\log|C|`` can make the
 log-likelihood appear to increase without bound.
 
+`structure`: a vector with one element per random effect, `nothing`
+(unstructured ``G_{0k}``) or a [`FactorAnalytic`](@ref) ``\\mathrm{FA}_k``
+structure (``G_0 = \\Lambda\\Lambda' + \\operatorname{diag}(\\psi)``),
+e.g. for genotype-by-environment covariance matrices of many
+environments, where an unstructured matrix has too many parameters and
+is often estimated on the boundary. It needs `method = :ai` and `param =
+:cholesky` (no `fix` or `equal`): the loadings and ``\\log\\psi`` are
+stepped on with the gradient and AI matrix of ``G_0`` transformed by
+``\\partial G_0/\\partial(\\Lambda, \\log\\psi)``; the ``\\log\\psi`` are
+scaled and clamped as single variance components (above) and every
+``\\psi_j`` is kept at least ``10^{-8}`` times the largest variance of its
+``G_0``, so ``G_0^{-1}`` stays usable in the mixed-model equations (a
+``\\psi_j`` on the boundary is returned at that floor). There is no EM
+fall-back for such models: if no AI step keeps the log-likelihood, the
+iteration stops.
+
 Iteration stops when the largest change in a covariance parameter is
 below `tol` times the largest parameter (at least 1); or, if `ltol` is
 given, when an AI step increases the log-likelihood by less than `ltol`
@@ -448,7 +641,8 @@ end
 function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:RandomEffect};
               σ²e = nothing, residual = nothing, method::Symbol = :ai, param::Symbol = :natural,
               zero = Int[], fix = Int[], equal = Vector{Int}[], tol = 1e-8, ltol = nothing,
-              ntol = nothing, maxiter = 200, maxhalve = 10, maxstep = 5.0, backend::Symbol = :auto)
+              ntol = nothing, maxiter = 200, maxhalve = 10, maxstep = 5.0, backend::Symbol = :auto,
+              structure = nothing)
     _check_matrix_kinv(effects, "reml")
     method in (:ai, :em) || throw(ArgumentError("method must be :ai or :em"))
     param in (:natural, :cholesky) || throw(ArgumentError("param must be :natural or :cholesky"))
@@ -465,6 +659,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
     G0 = [copy(r.G0) for r in effects]
     dims = [size.(Rm, 1); size.(G0, 1)]
     logv = [k ≤ nR && dims[k] == 1 for k in eachindex(dims)]
+    fa = _fa_check(structure, effects, nR, method, param, fix, equal)
     W = SparseMatrixCSC{Float64,Int}(hcat(sparse(X), (r.Z for r in effects)...))
     sk = [k for (k, r) in enumerate(effects) if r.Kinv isa AR1xAR1]   # spatial effects
     vok = _vspace_ok(effects, res, n)
@@ -481,7 +676,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
         store = _setup(yv, X, W, effects, blocks, zero)
     end
     p = neq - sum(size(r.Z, 2) for r in effects; init = 0)
-    θ = [_pars([Rm; G0]); reduce(vcat, [[r.Kinv.ρrow, r.Kinv.ρcol] for r in effects[sk]]; init = Float64[])]
+    θ = [_pars(Rm); _gpars(G0, structure); reduce(vcat, [[r.Kinv.ρrow, r.Kinv.ρcol] for r in effects[sk]]; init = Float64[])]
     K = _constraints(length(θ), fix, equal)
     if K !== nothing
         param == :natural && method == :ai ||
@@ -491,7 +686,7 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
         end
     end
     cons = (; K, fix, equal)
-    ctx = (; yv, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk)
+    ctx = (; yv, W, effects, blocks, nR, dims, logv, logK, hom, p, be, store, cons, sk, fa)
 
     ev = _reml_eval(ctx, θ; full = true)
     hist = [θ]
@@ -513,16 +708,66 @@ function reml(y::AbstractVector, X::AbstractMatrix, effects::AbstractVector{<:Ra
         it += 1
         conv && break
     end
-    mats = _unpack(θ, dims)
+    mats = _unpack(θ, dims, fa)
     R = mats[1:nR]
     nθR = sum(d * (d + 1) ÷ 2 for d in dims[1:nR])
-    AIinv = K === nothing ? _aiinv(ev.AI) : K * _aiinv(K' * ev.AI * K) * K'
+    Jn = _jacobian_nat(θ, dims, fa)
+    AIinv = K !== nothing ? K * _aiinv(K' * ev.AI * K) * K' :
+            Jn !== nothing ? _aiinv(Jn' * ev.AI * Jn) : _aiinv(ev.AI)
+    Λs, ψs = _fa_result(θ, dims, fa, nR)
     REMLResult(hom ? R[1][1, 1] : NaN, mats[nR+1:end], ev.logL, AIinv, reduce(hcat, hist), logLs, it,
-               ev.x, θ[1:nθR], steps, R, θ[_ncov(dims)+1:end])
+               ev.x, θ[1:nθR], steps, R, θ[_ncov(dims, fa)+1:end], Λs, ψs)
 end
 
 # EM update of the covariances; correlations are kept (an ECM step)
 _em_pars(ev, θ, dims) = [_pars([ev.em_R; ev.em_G]); θ[_ncov(dims)+1:end]]
+
+# the factor-analytic order of every covariance matrix (residuals first;
+# 0 unstructured), or nothing if no random effect has a structure
+function _fa_check(structure, effects, nR, method, param, fix, equal)
+    structure === nothing && return nothing
+    length(structure) == length(effects) ||
+        throw(ArgumentError("structure needs one element per random effect"))
+    fa = zeros(Int, nR + length(effects))
+    for (k, (s, r)) in enumerate(zip(structure, effects))
+        s === nothing && continue
+        s isa FactorAnalytic || throw(ArgumentError("structure elements must be nothing or FactorAnalytic"))
+        m = ncomponents(r)
+        s.k < m || throw(ArgumentError("effect $k: FactorAnalytic($(s.k)) needs more than $(s.k) components, it has $m"))
+        _npar(m, s.k) ≤ m * (m + 1) ÷ 2 ||
+            throw(ArgumentError("effect $k: FA$(s.k) of order $m has more parameters ($(_npar(m, s.k))) than an unstructured matrix ($(m * (m + 1) ÷ 2))"))
+        s.Λ === nothing || size(s.Λ, 1) == m ||
+            throw(ArgumentError("effect $k: Λ has $(size(s.Λ, 1)) rows, the effect $m components"))
+        fa[nR+k] = s.k
+    end
+    any(>(0), fa) || return nothing
+    method == :ai && param == :cholesky && isempty(fix) && isempty(equal) ||
+        throw(ArgumentError("FactorAnalytic structures need method = :ai and param = :cholesky, without fix or equal"))
+    fa
+end
+
+# starting parameters of the random-effect covariance matrices
+function _gpars(G0, structure)
+    structure === nothing && return _pars(G0)
+    reduce(vcat, [s === nothing ? _pars([G]) : s.Λ === nothing ? _fa_start(G, s.k) : _fa_pars(s.Λ, s.ψ)
+                  for (G, s) in zip(G0, structure)]; init = Float64[])
+end
+
+# loadings and specific variances per random effect (empty if unstructured)
+function _fa_result(θ, dims, fa, nR)
+    Λs, ψs = Matrix{Float64}[], Vector{Float64}[]
+    k = 0
+    for (b, m) in enumerate(dims)
+        kf = _kfa(fa, b)
+        np = _npar(m, kf)
+        if b > nR
+            Λ, ψ = kf > 0 ? _fa_parts(θ[k+1:k+np], m, kf) : (zeros(0, 0), Float64[])
+            push!(Λs, Λ); push!(ψs, ψ)
+        end
+        k += np
+    end
+    Λs, ψs
+end
 
 # θ = θ₀ + Kβ: one column of K per free parameter and per set in `equal`
 function _constraints(np, fix, equal)
@@ -578,13 +823,16 @@ end
 
 # parameters of the Cholesky-scale step that are the log pivot of a 1 × 1
 # random-effect covariance (a single variance component; residual
-# log-variances excluded)
-function _scalar_pivots(np, dims, logv)
+# log-variances excluded) or the log specific variance of a factor-analytic
+# matrix
+function _scalar_pivots(np, dims, logv, fa = nothing)
     mask = falses(np)
     k = 0
-    for (m, lv) in zip(dims, logv)
+    for (b, (m, lv)) in enumerate(zip(dims, logv))
+        kf = _kfa(fa, b)
         m == 1 && !lv && (mask[k+1] = true)
-        k += m * (m + 1) ÷ 2
+        k += _npar(m, kf)
+        kf > 0 && (mask[k-m+1:k] .= true)       # log ψ of a factor-analytic matrix
     end
     mask
 end
@@ -596,7 +844,7 @@ function _gain(ev, θ, ctx, param)
         K = ctx.cons.K
         g, H = K' * g, K' * H * K
     elseif param == :cholesky
-        J = _jacobian(θ, ctx.dims, ctx.logv)
+        J = _jacobian(θ, ctx.dims, ctx.logv, ctx.fa)
         g, H = J' * g, J' * H * J
     end
     dot(g, _modify_ai(H) \ g) / 2
@@ -612,7 +860,7 @@ end
 # step, -1 if no step keeps the log-likelihood: θ is returned and the
 # iteration stops, at the maximum within rounding).
 function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
-    (; dims, logv) = ctx
+    (; dims, logv, fa) = ctx
     K = ctx.cons.K
     if K !== nothing
         g, H = K' * ev.grad, K' * ev.AI * K
@@ -621,13 +869,13 @@ function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
         g, H = ev.grad, ev.AI
         cand = s -> θ + s
     else
-        J = _jacobian(θ, dims, logv)
-        φ = _to_phi(θ, dims, logv)
+        J = _jacobian(θ, dims, logv, fa)
+        φ = _to_phi(θ, dims, logv, fa)
         g, H = J' * ev.grad, J' * ev.AI * J
-        cand = s -> _from_phi(_floor_phi!(φ + s, dims, logv), dims, logv)
+        cand = s -> _from_phi(_floor_phi!(φ + s, dims, logv, fa), dims, logv, fa)
     end
     cap = param == :cholesky && K === nothing
-    sp = cap ? _scalar_pivots(length(g), dims, logv) : nothing
+    sp = cap ? _scalar_pivots(length(g), dims, logv, fa) : nothing
     Hm = Matrix(_modify_ai(H, sp))
     function attempt(s)
         # no element of a step beyond maxstep: the log pivots of single
@@ -640,8 +888,8 @@ function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
             b > maxstep && (s = s .* (maxstep / b))
         end
         c = cand(s)
-        _valid(c, dims) || return nothing
-        K === nothing && (c = _condfloor(c, dims))
+        _valid(c, dims, fa) || return nothing
+        K === nothing && (c = _condfloor(c, dims, fa))
         _reml_eval(ctx, c; full = false).logL ≥ ev.logL ? c : nothing
     end
     s0 = Symmetric(Hm) \ g
@@ -660,7 +908,9 @@ function _ai_step(ctx, θ, ev, param, maxhalve, maxstep)
     # EM step (projected onto the constraints), shortened towards θ until
     # it is in the parameter space and does not decrease the log-likelihood:
     # in exact arithmetic an EM step never does either, but on the boundary
-    # rounding can leave it outside (an indefinite matrix)
+    # rounding can leave it outside (an indefinite matrix). Not with
+    # factor-analytic matrices (an EM step is unstructured): stop.
+    fa === nothing || return θ, -1.0
     em = _em_pars(ev, θ, dims)
     K === nothing || (em = _project(em, θ, ctx.cons))
     α = 1.0
@@ -682,7 +932,8 @@ end
 # alone does not bound it, and with G₀⁻¹ of order 10¹⁴ in C the
 # log-likelihood is lost to rounding (it can even appear to increase
 # without bound towards a singular G₀)
-function _condfloor(θ, dims; rel = 1e-10)
+function _condfloor(θ, dims, fa = nothing; rel = 1e-10)
+    fa === nothing || return _condfloor_fa(θ, dims, fa; rel)
     mats = _unpack(θ, dims)
     changed = false
     for (k, M) in enumerate(mats)
@@ -695,6 +946,20 @@ function _condfloor(θ, dims; rel = 1e-10)
     end
     changed || return θ
     [_pars(mats); θ[_ncov(dims)+1:end]]
+end
+
+# the same, block by block, leaving factor-analytic matrices (kept
+# positive definite by their ψ floor) as they are
+function _condfloor_fa(θ, dims, fa; rel)
+    out = Float64[]
+    k = 0
+    for (b, m) in enumerate(dims)
+        np = _npar(m, fa[b])
+        v = θ[k+1:k+np]
+        append!(out, fa[b] > 0 ? v : _condfloor(v, [m]; rel))
+        k += np
+    end
+    append!(out, θ[k+1:end])
 end
 
 # ---- assembly --------------------------------------------------------
@@ -874,13 +1139,13 @@ end
 # scale), EM updates and solutions
 function _reml_eval(ctx, θ; full::Bool)
     ctx.be == :vspace && return _vspace_eval(ctx, θ; full)
-    (; yv, W, effects, blocks, nR, dims, hom, p, be, store, sk) = ctx
-    _valid(θ, dims) || return (logL = -Inf,)
-    mats = _unpack(θ, dims)
+    (; yv, W, effects, blocks, nR, dims, hom, p, be, store, sk, fa) = ctx
+    _valid(θ, dims, fa) || return (logL = -Inf,)
+    mats = _unpack(θ, dims, fa)
     R, G0 = mats[1:nR], mats[nR+1:end]
     # K_k⁻¹ (values on its pattern), K_k⁻¹ as a matrix, and log|K_k|;
     # AR1xAR1 effects at the current correlations
-    ρ = θ[_ncov(dims)+1:end]
+    ρ = θ[_ncov(dims, fa)+1:end]
     Kv = [nonzeros(Kk) for Kk in store.K]
     Km = Any[r.Kinv for r in effects]
     logK = copy(ctx.logK)
