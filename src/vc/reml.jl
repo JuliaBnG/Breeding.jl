@@ -196,7 +196,11 @@ an [`AR1xAR1`](@ref) `Kinv`). At convergence every ``\\psi_j`` so fixed is
 checked again at the floor: if the log-likelihood would increase by more
 than ``10^{-6}`` (``\\tfrac12 g_j^2/H_{jj}``, from the score and average
 information of ``\\psi_j``), it is released and the iteration resumes; a
-``\\psi_j`` is released at most once.
+``\\psi_j`` is released at most once. With `autozero = false` a ``\\psi_j``
+on the boundary stays at its floor, where the log-likelihood has a
+curvature of order ``1/\\psi_j`` along a curved ridge: the iteration then
+creeps, or stops on the parameter criterion before the maximum (seen
+0.36 below it in a 4-trait model).
 """
 struct FactorAnalytic
     k::Int
@@ -696,8 +700,10 @@ elements of ``C^{-1}`` on the pattern of ``C``, and the working variates
 ``Z_j\\hat f_c + Z^*_cKs_j`` (``K`` from a factorisation of ``K^{-1}``).
 The extended equations are rebuilt at every evaluation (their design
 depends on ``\\Lambda``); they are not supported with an
-[`AR1xAR1`](@ref) `Kinv` for the structured effect, nor where one residual
-group holds records of several components of it.
+[`AR1xAR1`](@ref) `Kinv` for the structured effect. Multi-trait models
+([`MultiTrait`](@ref) residuals, one component per trait) are supported:
+the elements of ``C^{-1}`` needed lie on the pattern of ``C`` for any
+residual grouping.
 
 Iteration stops when the largest change in a covariance parameter is
 below `tol` times the largest parameter (at least 1); or, if `ltol` is

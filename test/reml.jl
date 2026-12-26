@@ -451,6 +451,42 @@ end
     @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(5)])
     @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(4)])  # 5·4−6+5 > 15
 
+    # multi-trait residuals (MultiTrait, missing records; two replicate
+    # records per animal so that G₀ and R₀ separate): the extended
+    # equations equal the G₀⁻¹ path, ReducedRank(T) the unstructured fit.
+    # Here ψ₁ of FA1 is on the boundary: with autozero = false the G₀⁻¹
+    # path stops early at its floor (curvature ∝ 1/ψ₁ along a curved
+    # ridge, so the steps become tiny although the gradient is not)
+    let rng = Xoshiro(5), T = 4, q = 300
+        Gm = [1.2 0.0; 0.9 0.5; 0.6 -0.7; 1.0 0.3] * [1.2 0.0; 0.9 0.5; 0.6 -0.7; 1.0 0.3]' + Diagonal([0.3, 0.4, 0.2, 0.5])
+        U = randn(rng, q, T) * cholesky(Gm).U
+        Lr = cholesky(Symmetric(Matrix(1.5I(T) .+ 0.4))).U
+        Er = [randn(rng, 1, T) * Lr for _ in 1:q, _ in 1:2]
+        ob = rand(rng, q, T, 2) .< 0.75
+        ob[:, 1, :] .= true
+        cells = [(i, t, k) for t in 1:T for k in 1:2 for i in 1:q if ob[i, t, k]]
+        ym = [2.0 * t + U[i, t] + Er[i, k][t] for (i, t, k) in cells]
+        tr = [t for (i, t, k) in cells]
+        nm = length(ym)
+        Xm = sparse(1:nm, tr, 1.0, nm, T)
+        Zm = [sparse(findall(==(t), tr), [i for (i, t2, k) in cells if t2 == t], 1.0, nm, q) for t in 1:T]
+        resm = MultiTrait(tr, [(k - 1) * q + i for (i, t, k) in cells], Matrix(2.0I, T, T) .+ 0.2)
+        effm = [RandomEffect(Zm, I, Matrix(1.0I, T, T) .+ 0.3)]
+        fitm(st) = reml(ym, Xm, effm; residual = resm, param = :cholesky, structure = st)
+        mu = fitm(nothing)
+        m1 = fitm([FactorAnalytic(1)])
+        m1e = fitm([FactorAnalytic(1; extended = true)])
+        m1n = fitm([FactorAnalytic(1; autozero = false)])
+        mr = fitm([ReducedRank(T)])
+        @test m1.ψ[1][1] == 0 == m1e.ψ[1][1]
+        @test m1e.logL ≈ m1.logL atol = 1e-5
+        @test m1e.G0[1] ≈ m1.G0[1] rtol = 1e-3
+        @test m1e.R0[1] ≈ m1.R0[1] rtol = 1e-3
+        @test m1n.logL ≤ m1.logL + 1e-6
+        @test mr.logL ≈ mu.logL atol = 1e-5
+        @test m1.logL ≤ mu.logL + 1e-6
+    end
+
     # Heywood case (true ψ₂ = 0): with autozero, ψ₂ is fixed at 0 once at
     # its floor; the same maximum as with ψ₂ fixed at 0 from the start, at
     # least that reached with ψ₂ left at the floor (which creeps). (`met`

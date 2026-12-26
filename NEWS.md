@@ -33,8 +33,11 @@
     trace from C⁻¹ on the pattern of C; working variates
     Z_j f̂_c + Z*_c K s_j. `FactorAnalytic(k; extended = true)` uses them
     with every ψ.
-  - Not supported: an `AR1xAR1` `Kinv` for the structured effect; a
-    residual group holding records of several of its components.
+  - Not supported: an `AR1xAR1` `Kinv` for the structured effect.
+    Multi-trait models (`MultiTrait` residuals, one component per trait)
+    work: on a simulated 5-trait model with missing records, FA2 through
+    the extended equations equals FA2 through G₀⁻¹ and `ReducedRank(5)`
+    equals the unstructured fit.
   - Simulated multi-environment trials: PC1 and PC2 log L equal to
     WOMBAT's (5 environments −7060.945, −6990.344; 15 environments
     −24607.513, −24282.018), in 17–38 iterations (WOMBAT stopped at
@@ -49,6 +52,10 @@
     ½g²/H > 1e-6.
   - `AIinv` and `history` now hold every ψ of a factor-analytic matrix,
     with zero rows for those fixed at 0 (by `zero` or `autozero`).
+  - With `autozero = false` a ψ at its floor can stop the iteration
+    before the maximum (curvature of order 1/ψ along a curved ridge, so
+    the steps become tiny although the gradient is not): 0.36 below it
+    for FA1 in a simulated 4-trait model.
   - Simulated trials (FA2, 5 and 15 environments, 3 replicates; FA3):
     the same log L as with ψ left at the floor, in 13–23 iterations
     instead of 17–30 where a ψ is at the boundary, and 131 instead of
