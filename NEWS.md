@@ -1,5 +1,31 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### Added
+
+- `reml`: factor-analytic covariance matrices of random effects,
+  `structure = [FactorAnalytic(k)]` (one element per random effect,
+  `nothing` for unstructured), G₀ = ΛΛ′ + diag(ψ) with lower-trapezoidal
+  loadings (TODO-B3, first part).
+  - Fitted by AI on the Cholesky scale: the gradient and AI matrix of
+    G₀ are transformed by ∂G₀/∂(Λ, log ψ). The log ψ are scaled and
+    clamped as single variance components (v0.8.7), and each ψ is kept
+    at least 1e-8 times the largest variance of its G₀ (Heywood cases
+    end at that floor).
+  - Starting values from the effect's `G0` (leading eigenvectors), or
+    `FactorAnalytic(Λ, ψ)`.
+  - `REMLResult` has new fields `Λ` and `ψ`; `AIinv` and `history`
+    hold the free loadings and ψ of such effects.
+  - Needs `method = :ai`, `param = :cholesky`, no `fix`/`equal`; no EM
+    fall-back.
+  - Simulated multi-environment trials (15 environments, 800
+    genotypes): log L of FA1 and FA2 equal to Echidna's (−24401.591,
+    −24214.331), 26–34 iterations, 2–3 s.
+  - Not yet: ψ exactly 0 and reduced-rank (PC_k) matrices, which need
+    the extended mixed-model equations (Thompson et al., 2003; Meyer,
+    2009) so that G₀⁻¹ is never formed.
+
 ## v0.8.7 (2026-12-25)
 
 ### Fixed
