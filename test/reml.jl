@@ -456,7 +456,7 @@ end
     # least that reached with ψ₂ left at the floor (which creeps). (`met`
     # assigns the testset's y and X: run last.)
     ψh = [0.4, 0.0, 0.3, 0.5, 0.7]
-    yh, Xh, Zh, resh = met(Xoshiro(13), Λt, ψh, 300)
+    yh, Xh, Zh, resh = met(Xoshiro(21), Λt, ψh, 300)   # ψ₂ on the boundary with Julia 1.10 and 1.13
     effh = [RandomEffect(Zh, I, G0)]
     ha = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2)])
     hn = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2; autozero = false)])
