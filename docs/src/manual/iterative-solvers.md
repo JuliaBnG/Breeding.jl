@@ -90,6 +90,19 @@ r = solve_mme(m; x0 = previous, tol = 1e-8, info = true)   # (x, iterations, con
 `m × m` block per level of each random effect. A solve that stops at
 `maxiter` without converging gives a warning.
 
+For single-step equations, `precond = :cholesky`
+([`Breeding.CholeskyPrecond`](@ref)) usually needs far fewer iterations.
+It factors, once, the same equations with ``A^{-1}`` in place of
+``H^{-1}``. These equations are sparse, so their exact Cholesky factor is
+cheap. Each iteration then applies the factor, and PCG only has to
+resolve the genomic part of ``H^{-1}``. For an operator other than
+`HinvAPYOperator`, pass `precond_kinv`, a function that returns a sparse
+stand-in for it:
+
+```julia
+r = solve_mme(m; precond = :cholesky, x0 = previous, tol = 1e-8, info = true)
+```
+
 Several evaluations that share one operator, such as the single-trait
 and direct–maternal evaluations of a breeding programme with the same
 ``H^{-1}``, can be solved together. Pass a vector of

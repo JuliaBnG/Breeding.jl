@@ -1,4 +1,4 @@
-@testset "matrix-free MME (MMEOperator, block-Jacobi PCG)" begin
+@testset "matrix-free MME (MMEOperator, block-Jacobi and Cholesky PCG)" begin
     rng = Xoshiro(141)
     N = 600
     s = [i <= 60 ? 0 : rand(rng, 1:i-1) for i in 1:N]
@@ -22,6 +22,10 @@
             @test maximum(abs, r.x - xe) < 1e-8
         end
         @test solutions(mo, xe).random[1] ≈ solutions(me, xe).random[1]
+        # with the exact matrix as the sparse stand-in, the Cholesky preconditioner is exact
+        r = solve_mme(mo; precond = :cholesky, precond_kinv = o -> o.K, tol = 1e-12, info = true)
+        @test r.converged && r.iterations <= 2
+        @test maximum(abs, r.x - xe) < 1e-8
         # a warm start from the solution converges at once
         @test solve_mme(mo; x0 = xe, tol = 1e-8, info = true).iterations <= 1
         # too few iterations: a warning, and converged = false
@@ -39,11 +43,12 @@
         mo = mme(y, X3, [RandomEffect([Z, Zm], OpWrap(Ainv), G0)]; Rinv = w ./ 0.5)
         for zero in (Int[], [2])
             xe = solve_mme(me; zero)
-            for pc in (:block, :jacobi)
-                r = solve_mme(mo; zero, precond = pc, tol = 1e-12, info = true)
+            for pc in (:block, :jacobi, :cholesky)
+                r = solve_mme(mo; zero, precond = pc, precond_kinv = o -> o.K, tol = 1e-12, info = true)
                 @test r.converged
                 @test maximum(abs, r.x - xe) < 1e-7 * maximum(abs, xe)
                 @test all(r.x[zero] .== 0)
+                pc == :cholesky && @test r.iterations <= 2
             end
         end
         it(pc) = solve_mme(mo; precond = pc, tol = 1e-10, info = true).iterations
@@ -62,6 +67,9 @@
         mo = mme(y, X, [RandomEffect(Z, OpWrap(Ainv), 0.4)]; σ²e = 0.6)
         @test_throws ArgumentError solve_mme(mo; method = :direct)
         @test_throws ArgumentError solve_mme(mo; precond = :ilu)
+        @test_throws ArgumentError solve_mme(mo; precond = :cholesky)            # no stand-in for OpWrap
+        @test_throws DimensionMismatch solve_mme(mo; precond = :cholesky, precond_kinv = o -> o.K[1:10, 1:10])
+        @test_throws ArgumentError solve_mme(mo; precond = :cholesky, precond_kinv = o -> -10.0 * o.K)
         @test_throws ArgumentError RandomEffect(Z, "not an operator", 0.4)
         @test_throws ArgumentError reml(y, X, [RandomEffect(Z, OpWrap(Ainv), 0.4)]; σ²e = 0.6)
         @test_throws ArgumentError gibbs(y, X, [RandomEffect(Z, OpWrap(Ainv), 0.4)]; σ²e = 0.6, niter = 10, burnin = 0)
@@ -82,11 +90,13 @@
               mme(y2, X, [RandomEffect(Z, K2, 0.25)]; σ²e = 0.75)]
         zero = [Int[], [2], Int[], Int[]]
         x0 = [nothing, nothing, nothing, fill(0.1, length(ms[4].rhs))]
-        for crit in (:residual, :change), pc in (:block, :jacobi)
-            sep = [solve_mme(ms[s]; zero = zero[s], x0 = x0[s], precond = pc, criterion = crit,
-                             tol = 1e-10, info = true) for s in eachindex(ms)]
+        # stand-in for :cholesky: a perturbed A⁻¹, so that PCG needs a few iterations
+        pk = o -> o.K + 0.3I
+        for crit in (:residual, :change), pc in (:block, :jacobi, :cholesky)
+            sep = [solve_mme(ms[s]; zero = zero[s], x0 = x0[s], precond = pc, precond_kinv = pk,
+                             criterion = crit, tol = 1e-10, info = true) for s in eachindex(ms)]
             empty!(K.ncols); empty!(K2.ncols)
-            tog = solve_mme(ms; zero, x0, precond = pc, criterion = crit, tol = 1e-10, info = true)
+            tog = solve_mme(ms; zero, x0, precond = pc, precond_kinv = pk, criterion = crit, tol = 1e-10, info = true)
             @test length(tog) == 4
             for s in eachindex(ms)
                 @test tog[s].converged
@@ -111,6 +121,7 @@
         @test_throws DimensionMismatch solve_mme(ms; x0 = [zeros(3), nothing, nothing, nothing])
         @test_throws ArgumentError solve_mme(ms; method = :direct)
         @test_throws ArgumentError solve_mme(ms; precond = :ilu)
+        @test_throws ArgumentError solve_mme(ms; precond = :cholesky)            # no stand-in for CountOp
         @test_throws ArgumentError solve_mme(ms; criterion = :other)
     end
 
@@ -141,6 +152,15 @@
             tog = solve_mme(ms; tol = 1e-10, info = true)
             @test [r.iterations for r in tog] == [r.iterations for r in sep]
             @test all(maximum(abs, t.x - r.x) <= 1e-8 * maximum(abs, r.x) for (t, r) in zip(tog, sep))
+            # precond = :cholesky: A⁻¹ as the stand-in for H⁻¹, by default
+            rc = solve_mme(ms[1]; precond = :cholesky, tol = 1e-12, info = true)
+            @test rc.converged
+            @test maximum(abs, rc.x - xe) < 1e-8
+            @test solve_mme(ms[1]; precond = :cholesky, tol = 1e-10, info = true).iterations < sep[1].iterations
+            sepc = [solve_mme(m; precond = :cholesky, tol = 1e-10, info = true) for m in ms]
+            togc = solve_mme(ms; precond = :cholesky, tol = 1e-10, info = true)
+            @test [r.iterations for r in togc] == [r.iterations for r in sepc]
+            @test all(maximum(abs, t.x - r.x) <= 1e-8 * maximum(abs, r.x) for (t, r) in zip(togc, sepc))
         end
     end
 end

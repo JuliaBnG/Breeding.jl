@@ -35,6 +35,7 @@ reliability
 ```@docs
 pcg
 Breeding.BlockJacobi
+Breeding.CholeskyPrecond
 gauss_seidel
 jacobi
 AnimalModelIOD
