@@ -1,5 +1,75 @@
 # Breeding.jl release notes
 
+## Unreleased
+
+### Added
+
+- `reml`: factor-analytic covariance matrices of random effects,
+  `structure = [FactorAnalytic(k)]` (one element per random effect,
+  `nothing` for unstructured), G₀ = ΛΛ′ + diag(ψ) with lower-trapezoidal
+  loadings (TODO-B3, first part).
+  - Fitted by AI on the Cholesky scale: the gradient and AI matrix of
+    G₀ are transformed by ∂G₀/∂(Λ, log ψ). The log ψ are scaled and
+    clamped as single variance components (v0.8.7), and each ψ is kept
+    at least 1e-8 times the largest variance of its G₀ (Heywood cases
+    end at that floor).
+  - Starting values from the effect's `G0` (leading eigenvectors), or
+    `FactorAnalytic(Λ, ψ)`.
+  - `REMLResult` has new fields `Λ` and `ψ`; `AIinv` and `history`
+    hold the free loadings and ψ of such effects.
+  - Needs `method = :ai`, `param = :cholesky`, no `fix`/`equal`; no EM
+    fall-back.
+  - Simulated multi-environment trials (15 environments, 800
+    genotypes): log L of FA1 and FA2 equal to Echidna's (−24401.591,
+    −24214.331), 26–34 iterations, 2–3 s.
+- `reml`: reduced-rank covariance matrices, `structure =
+  [ReducedRank(k)]` (G₀ = ΛΛ′ of rank k, WOMBAT's PC models), and
+  factor-analytic matrices with specific variances fixed at 0,
+  `FactorAnalytic(k; zero = [j, …])` (TODO-B3, second part).
+  - Fitted through the extended mixed-model equations (Thompson et al.,
+    2003; Meyer, 2009): u = (Λ ⊗ I)f + δ, common factors f ~ N(0, I ⊗ K)
+    and specific effects δ_j ~ N(0, ψ_j K) for the estimated ψ, so G₀⁻¹
+    is never formed. Gradient for Λ_jc: −tr(K Z*_c′PZ_j) + s_j′f̂_c, the
+    trace from C⁻¹ on the pattern of C; working variates
+    Z_j f̂_c + Z*_c K s_j. `FactorAnalytic(k; extended = true)` uses them
+    with every ψ.
+  - The setup of the extended equations is kept across evaluations: their
+    pattern does not depend on Λ, and the products W_a′W_b of their design
+    are formed from those of the original equations (W_ext = W T(Λ)) by a
+    term list made once, with the symbolic factorisation, the
+    selected-inversion plan and the positions of the loading traces kept.
+    S4 (10 traits, 2004 animals): PC2 0.19 s per iterate instead of
+    about 1.05; extended FA2 1.0 s (24 558 equations; FA2 through G₀⁻¹
+    0.7 s). S5B (15 environments): extended FA2 1.6 s instead of 5.0,
+    PC1/PC2 0.8 s instead of 1.4. Log-likelihoods unchanged.
+  - Not supported: an `AR1xAR1` `Kinv` for the structured effect.
+    Multi-trait models (`MultiTrait` residuals, one component per trait)
+    work: on a simulated 5-trait model with missing records, FA2 through
+    the extended equations equals FA2 through G₀⁻¹ and `ReducedRank(5)`
+    equals the unstructured fit.
+  - Simulated multi-environment trials: PC1 and PC2 log L equal to
+    WOMBAT's (5 environments −7060.945, −6990.344; 15 environments
+    −24607.513, −24282.018), in 17–38 iterations (WOMBAT stopped at
+    its 520-round limit for three of them); FA2 with the floored ψ fixed
+    at 0 reaches the same log L in 8–12 iterations instead of 17–30.
+- `reml`: a specific variance of a `FactorAnalytic` matrix that stays at
+  its floor is fixed at 0 automatically (`autozero = true`, default;
+  TODO-B3).
+  - Switched after two iterates at the floor with ∂log L/∂ψ_j ≤ 0; the
+    fit continues in the extended equations. At convergence each such
+    ψ_j is evaluated at the floor again and released (once) if
+    ½g²/H > 1e-6.
+  - `AIinv` and `history` now hold every ψ of a factor-analytic matrix,
+    with zero rows for those fixed at 0 (by `zero` or `autozero`).
+  - With `autozero = false` a ψ at its floor can stop the iteration
+    before the maximum (curvature of order 1/ψ along a curved ridge, so
+    the steps become tiny although the gradient is not): 0.36 below it
+    for FA1 in a simulated 4-trait model.
+  - Simulated trials (FA2, 5 and 15 environments, 3 replicates; FA3):
+    the same log L as with ψ left at the floor, in 13–23 iterations
+    instead of 17–30 where a ψ is at the boundary, and 131 instead of
+    483 for an FA3 fit whose ψ crept at the floor.
+
 ## v0.8.8 (2026-12-27)
 
 ### Added

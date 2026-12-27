@@ -341,3 +341,170 @@ end
         @test r.σ²e ≈ r1.σ²e rtol = 1e-5
     end
 end
+
+@testset "REML: factor-analytic G (FA_k)" begin
+    # Jacobian of vech(ΛΛ′ + Ψ) against central differences
+    Λ = [1.2 0.0; -0.4 0.9; 0.7 0.3; 0.1 -0.5]
+    ψ = [0.5, 0.8, 0.3, 1.1]
+    v = Breeding._fa_pars(Λ, ψ)
+    @test length(v) == Breeding._npar(4, 2) == 11
+    f(w) = Breeding._pars(Breeding._unpack(w, [4], [Breeding._Blk(2, nothing)]))
+    J = Breeding._fa_jacobian(Λ, ψ, false)
+    Jd = reduce(hcat, [(f(v + 1e-6 * e) - f(v - 1e-6 * e)) / 2e-6 for e in eachcol(Matrix(1.0I, 11, 11))])
+    @test J ≈ Jd atol = 1e-8
+    φ = Breeding._to_phi(v, [4], [false], [Breeding._Blk(2, nothing)])
+    @test Breeding._from_phi(φ, [4], [false], [Breeding._Blk(2, nothing)]) ≈ v
+    @test Breeding._jacobian(v, [4], [false], [Breeding._Blk(2, nothing)]) ≈ J * Diagonal([ones(7); ψ])
+    # starting values reproduce G where the FA structure is exact
+    G = Λ * Λ' + Diagonal(ψ)
+    s = Breeding._fa_start(G, 2)
+    Ls, ps = Breeding._fa_parts(s, 4, 2)
+    @test Ls[1, 2] == 0 && all(diag(Ls) .≥ 0) && all(ps .> 0)
+
+    # E environments, q genotypes, 80% of the genotype × environment
+    # cells recorded with two replicates each (with one record per cell,
+    # the genetic and residual variance of an environment are confounded),
+    # heterogeneous residuals
+    function met(rng, Λ, ψ, q)
+        E = size(Λ, 1)
+        g = randn(rng, q, size(Λ, 2)) * Λ' + randn(rng, q, E) * Diagonal(sqrt.(ψ))
+        env = repeat(1:E, inner = q)
+        gen = repeat(1:q, outer = E)
+        keep = rand(rng, length(env)) .< 0.8
+        env, gen = repeat(env[keep], 2), repeat(gen[keep], 2)
+        keep = trues(length(env))
+        env, gen = env[keep], gen[keep]
+        y = [2.0 * e + g[i, e] + randn(rng) * sqrt(1.0 + e / 4) for (i, e) in zip(gen, env)]
+        X, _ = incidence(env)
+        Zs = [sparse(findall(==(e), env), gen[env.==e], 1.0, length(y), q) for e in 1:E]
+        y, X, Zs, HetClasses(env, fill(2.0, E))
+    end
+
+    # order 3, FA1 has as many parameters as an unstructured matrix: same
+    # maximum, inside the parameter space
+    y, X, Zs, res = met(Xoshiro(11), reshape([2.0, 1.5, 1.2], 3, 1), [1.0, 0.8, 1.2], 400)
+    G0 = Matrix(1.0I, 3, 3) .+ 0.5
+    ru = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, param = :cholesky)
+    rf = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = res, param = :cholesky,
+              structure = [FactorAnalytic(1)])
+    @test rf.iterations < 200
+    @test rf.logL ≈ ru.logL atol = 1e-6
+    @test rf.G0[1] ≈ ru.G0[1] rtol = 1e-4
+    @test rf.G0[1] ≈ rf.Λ[1] * rf.Λ[1]' + Diagonal(rf.ψ[1])
+    @test size(rf.AIinv) == (3 + 6, 3 + 6)
+
+    # order 5, FA2 truth: FA1 ≤ FA2 ≤ US; FA2 reaches the same maximum
+    # from the default start and from the truth
+    Λt = [1.5 0.0; 1.2 0.6; 0.8 -0.9; 1.0 0.4; -0.3 1.1]
+    ψt = [0.4, 0.6, 0.3, 0.5, 0.7]
+    y, X, Zs, res = met(Xoshiro(12), Λt, ψt, 300)
+    G0 = Matrix(1.0I, 5, 5) .+ 0.3
+    eff = [RandomEffect(Zs, I, G0)]
+    ru = reml(y, X, eff; residual = res, param = :cholesky, maxiter = 500)
+    r1 = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(1)])
+    r2 = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2)])
+    r2t = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(Λt, ψt)])
+    for r in (r1, r2, r2t)
+        @test r.iterations < 200
+        @test all(diff(r.logLs) .≥ -1e-9)
+        @test all(r.ψ[1] .> 0)
+    end
+    @test r1.logL ≤ r2.logL + 1e-6
+    @test r2.logL ≤ ru.logL + 1e-6
+    @test r2.logL ≈ r2t.logL atol = 1e-5
+    @test r2.G0[1] ≈ r2t.G0[1] rtol = 1e-3
+    @test size(r2.Λ[1]) == (5, 2) && r2.Λ[1][1, 2] == 0
+    @test size(r2.AIinv, 1) == size(r2.history, 1) == 5 + 14
+    @test norm(r2.G0[1] - Λt * Λt' - Diagonal(ψt)) < norm(Λt * Λt' + Diagonal(ψt))   # sensible estimate
+
+    # extended equations (u = (Λ ⊗ I)f + δ, no G₀⁻¹): with all ψ, the
+    # same fit as through G₀⁻¹; reduced rank and ψ fixed at 0 in between
+    r2e = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2; extended = true)])
+    @test r2e.logL ≈ r2.logL atol = 1e-6
+    @test r2e.G0[1] ≈ r2.G0[1] rtol = 1e-4
+    @test r2e.solutions ≈ r2.solutions rtol = 1e-4 atol = 1e-6
+    @test size(r2e.AIinv) == size(r2.AIinv)
+    rr2 = reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(2)])
+    rz = reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(2; zero = [1, 3])])
+    for r in (r2e, rr2, rz)
+        @test r.iterations < 200
+        @test all(diff(r.logLs) .≥ -1e-9)
+    end
+    @test rank(rr2.G0[1]; rtol = 1e-10) == 2
+    @test rr2.G0[1] ≈ rr2.Λ[1] * rr2.Λ[1]'
+    @test rz.ψ[1][[1, 3]] == [0.0, 0.0] && all(rz.ψ[1][[2, 4, 5]] .> 0)
+    @test rr2.logL ≤ rz.logL + 1e-6
+    @test rz.logL ≤ r2.logL + 1e-6
+    @test size(rz.AIinv, 1) == size(rz.history, 1) == 5 + 9 + 5         # every ψ, 0 rows where fixed
+    @test all(rz.AIinv[5+9+1, :] .== 0) && all(rz.AIinv[:, 5+9+3] .== 0) && all(rz.history[5+9+3, :] .== 0)
+    # full rank: the Cholesky factor, the same maximum as unstructured
+    rr5 = reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(5)], maxiter = 500)
+    @test rr5.logL ≈ ru.logL atol = 1e-5
+    @test rr5.G0[1] ≈ ru.G0[1] rtol = 1e-3
+
+    # argument checks
+    @test_throws ArgumentError FactorAnalytic(0)
+    @test_throws ArgumentError ReducedRank(0)
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [ReducedRank(6)])
+    @test_throws ArgumentError FactorAnalytic([1.0 0.5; 0.5 1.0; 0.2 0.1], [1.0, 1.0, 1.0])   # Λ[1, 2] ≠ 0
+    @test_throws ArgumentError reml(y, X, eff; residual = res, structure = [FactorAnalytic(1)])   # :natural
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(5)])
+    @test_throws ArgumentError reml(y, X, eff; residual = res, param = :cholesky, structure = [FactorAnalytic(4)])  # 5·4−6+5 > 15
+
+    # multi-trait residuals (MultiTrait, missing records; two replicate
+    # records per animal so that G₀ and R₀ separate): the extended
+    # equations equal the G₀⁻¹ path, ReducedRank(T) the unstructured fit.
+    # Here ψ₁ of FA1 is on the boundary: with autozero = false the G₀⁻¹
+    # path stops early at its floor (curvature ∝ 1/ψ₁ along a curved
+    # ridge, so the steps become tiny although the gradient is not)
+    let rng = Xoshiro(5), T = 4, q = 300
+        Gm = [1.2 0.0; 0.9 0.5; 0.6 -0.7; 1.0 0.3] * [1.2 0.0; 0.9 0.5; 0.6 -0.7; 1.0 0.3]' + Diagonal([0.3, 0.4, 0.2, 0.5])
+        U = randn(rng, q, T) * cholesky(Gm).U
+        Lr = cholesky(Symmetric(Matrix(1.5I(T) .+ 0.4))).U
+        Er = [randn(rng, 1, T) * Lr for _ in 1:q, _ in 1:2]
+        ob = rand(rng, q, T, 2) .< 0.75
+        ob[:, 1, :] .= true
+        cells = [(i, t, k) for t in 1:T for k in 1:2 for i in 1:q if ob[i, t, k]]
+        ym = [2.0 * t + U[i, t] + Er[i, k][t] for (i, t, k) in cells]
+        tr = [t for (i, t, k) in cells]
+        nm = length(ym)
+        Xm = sparse(1:nm, tr, 1.0, nm, T)
+        Zm = [sparse(findall(==(t), tr), [i for (i, t2, k) in cells if t2 == t], 1.0, nm, q) for t in 1:T]
+        resm = MultiTrait(tr, [(k - 1) * q + i for (i, t, k) in cells], Matrix(2.0I, T, T) .+ 0.2)
+        effm = [RandomEffect(Zm, I, Matrix(1.0I, T, T) .+ 0.3)]
+        fitm(st) = reml(ym, Xm, effm; residual = resm, param = :cholesky, structure = st)
+        mu = fitm(nothing)
+        m1 = fitm([FactorAnalytic(1)])
+        m1e = fitm([FactorAnalytic(1; extended = true)])
+        m1n = fitm([FactorAnalytic(1; autozero = false)])
+        mr = fitm([ReducedRank(T)])
+        @test m1.ψ[1][1] == 0 == m1e.ψ[1][1]
+        @test m1e.logL ≈ m1.logL atol = 1e-5
+        @test m1e.G0[1] ≈ m1.G0[1] rtol = 1e-3
+        @test m1e.R0[1] ≈ m1.R0[1] rtol = 1e-3
+        @test m1n.logL ≤ m1.logL + 1e-6
+        @test mr.logL ≈ mu.logL atol = 1e-5
+        @test m1.logL ≤ mu.logL + 1e-6
+    end
+
+    # Heywood case (true ψ₂ = 0): with autozero, ψ₂ is fixed at 0 once at
+    # its floor; the same maximum as with ψ₂ fixed at 0 from the start, at
+    # least that reached with ψ₂ left at the floor (which creeps). (`met`
+    # assigns the testset's y and X: run last.)
+    ψh = [0.4, 0.0, 0.3, 0.5, 0.7]
+    yh, Xh, Zh, resh = met(Xoshiro(21), Λt, ψh, 300)   # ψ₂ on the boundary with Julia 1.10 and 1.13
+    effh = [RandomEffect(Zh, I, G0)]
+    ha = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2)])
+    hn = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2; autozero = false)])
+    hz = reml(yh, Xh, effh; residual = resh, param = :cholesky, structure = [FactorAnalytic(2; zero = [2])])
+    @test hn.ψ[1][2] < 1e-6 * maximum(diag(hn.G0[1]))         # on the boundary
+    @test ha.ψ[1][2] == 0 && all(ha.ψ[1][[1, 3, 4, 5]] .> 0)
+    @test all(diff(ha.logLs) .≥ -1e-6)
+    @test ha.logL ≥ hn.logL - 1e-6
+    @test ha.logL - hn.logL < 1e-3
+    @test ha.logL ≈ hz.logL atol = 1e-5
+    @test ha.G0[1] ≈ hz.G0[1] rtol = 1e-3
+    @test size(ha.AIinv, 1) == size(ha.history, 1) == size(hn.AIinv, 1) == 5 + 14
+    @test all(ha.AIinv[5+9+2, :] .== 0) && ha.history[5+9+2, end] == 0
+    @test ha.iterations < 200 && ha.iterations ≤ hn.iterations
+end

@@ -137,6 +137,39 @@ agree to ``4 \times 10^{-6}``. Smooth terms often have zero variance;
 on the log-Cholesky scale such a term approaches the boundary slowly
 (127 iterations there), and `param = :natural` may not converge.
 
+### Factor-analytic covariance matrices (multi-environment trials)
+
+For genotype-by-environment effects over many environments an
+unstructured ``\mathbf{G}_0`` has ``m(m+1)/2`` parameters and is often
+estimated on the boundary of the parameter space. A
+[`FactorAnalytic`](@ref) structure, ``\mathbf{G}_0 =
+\boldsymbol{\Lambda}\boldsymbol{\Lambda}' +
+\operatorname{diag}(\boldsymbol{\psi})`` with ``k`` factors (Smith et
+al., 2001), is given per random effect with the `structure` keyword:
+
+```julia
+Zs = [sparse(findall(==(j), env), geno[env .== j], 1.0, n, ngeno) for j in 1:E]
+r = reml(y, X, [RandomEffect(Zs, I, G0)]; residual = HetClasses(env, R0),
+         param = :cholesky, structure = [FactorAnalytic(2)])
+r.Λ[1], r.ψ[1]        # loadings (E × 2, Λ[1, 2] = 0) and specific variances
+r.G0[1]               # Λ Λ′ + diag(ψ)
+```
+
+Specific variances at the boundary (Heywood cases) are fixed at 0
+automatically, as ASReml and Echidna do: a ``\psi_j`` that stays at its
+floor (``10^{-8}`` times the largest variance of ``\mathbf{G}_0``) for two
+iterates, with a non-positive score there, is set to 0 and the fit goes
+on in the extended equations below; at convergence it is released again
+if the log-likelihood would increase. `zero = [4]` fixes ``\psi_4`` at 0
+from the start, `autozero = false` leaves it at the floor.
+A reduced-rank matrix ``\mathbf{G}_0 = \boldsymbol{\Lambda}\boldsymbol{\Lambda}'``
+(the leading principal components, WOMBAT's `PC` models) is
+[`ReducedRank`](@ref)`(k)`. Both are fitted through the extended
+mixed-model equations, with common factors and specific effects as
+random effects, so that the singular ``\mathbf{G}_0`` is never inverted.
+On a simulated trial of 15 environments the log-likelihoods of FA1 and
+FA2 equal Echidna's, and those of PC1 and PC2 WOMBAT's.
+
 ---
 
 ## Bayesian Gibbs Sampling
