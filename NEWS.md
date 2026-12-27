@@ -1,6 +1,6 @@
 # Breeding.jl release notes
 
-## Unreleased
+## v0.8.9 (2026-12-27)
 
 ### Added
 
