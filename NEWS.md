@@ -1,5 +1,31 @@
 # Breeding.jl release notes
 
+## v0.8.8 (2026-12-27)
+
+### Added
+
+- `solve_mme(...; precond = :cholesky)` for matrix-free mixed-model
+  equations, for one system and for several solved together.
+  - The preconditioner is a sparse Cholesky factor (CHOLMOD) of the
+    data part of the equations plus Gi ⊗ S for each operator, where S
+    is a sparse stand-in for the operator K⁻¹. For
+    `RelationshipMatrices.HinvAPYOperator` the default stand-in is its
+    pedigree A⁻¹; PCG resolves the genomic part.
+  - For other operators, pass `precond_kinv`, a function from an
+    operator to its q × q sparse stand-in. A missing stand-in, a wrong
+    size or a stand-in that makes the equations not positive definite
+    gives an `ArgumentError`.
+  - Constrained equations (`zero`) get identity rows in the factor.
+  - Solving together, the triangular solves of the systems still
+    iterating run on separate threads.
+  - On ten single-trait and maternal systems of one simulated year
+    (ssGBLUP with an APY H⁻¹, solved together from zero), the slowest
+    system took 230 instead of 722 iterations and the solve 67.2
+    instead of 145.2 s (8 threads). Each iteration costs about a
+    third more than with `:block`.
+  - `:block` stays the default.
+- `Breeding.CholeskyPrecond` in the API reference.
+
 ## v0.8.7 (2026-12-25)
 
 ### Fixed
